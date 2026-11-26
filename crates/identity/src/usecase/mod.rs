@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::domain::{Email, FailureCount, Password, Role, TenantAccess, TenantName};
+use crate::domain::{Email, FailureCount, Password, PrincipalKind, Role, TenantAccess, TenantName};
 
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
@@ -15,6 +15,8 @@ pub enum SessionError {
     TenantFrozen,
     TenantNotFound,
     Unauthenticated,
+    Forbidden,
+    Conflict,
     IdempotencyMismatch,
     Password,
     Database(String),
@@ -28,6 +30,8 @@ impl std::fmt::Display for SessionError {
             Self::TenantFrozen => f.write_str("tenant frozen"),
             Self::TenantNotFound => f.write_str("tenant not found"),
             Self::Unauthenticated => f.write_str("unauthenticated"),
+            Self::Forbidden => f.write_str("forbidden"),
+            Self::Conflict => f.write_str("conflict"),
             Self::IdempotencyMismatch => f.write_str("idempotency fingerprint mismatch"),
             Self::Password => f.write_str("password hash error"),
             Self::Database(message) => f.write_str(message),
@@ -63,6 +67,37 @@ pub struct Profile {
     pub tenant_id: Uuid,
     pub email: String,
     pub role: Role,
+}
+
+pub struct Principal {
+    pub kind: PrincipalKind,
+    pub tenant_id: Option<Uuid>,
+    pub user_id: Option<Uuid>,
+}
+
+pub enum Me {
+    Member(Profile),
+    Operator,
+}
+
+pub struct CreateMemberCommand {
+    pub idempotency_key: String,
+    pub tenant_id: Uuid,
+    pub actor_id: Uuid,
+    pub email: Email,
+    pub password: Password,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CreatedMember {
+    pub user_id: Uuid,
+    pub tenant_id: Uuid,
+    pub email: String,
+    pub role: String,
+}
+
+pub struct IssuedOperator {
+    pub token: String,
 }
 
 pub struct NewUser<'a> {
@@ -184,6 +219,21 @@ pub trait IdentityStore {
         pool: &chassis::PgPool,
         token_hash: &[u8],
     ) -> Result<Option<SessionRecord>, SessionError>;
+
+    async fn lock_scope(&self, tx: &mut Tx, scope: &str) -> Result<(), SessionError>;
+
+    async fn insert_operator_session(
+        &self,
+        pool: &chassis::PgPool,
+        session_id: Uuid,
+        token_hash: &[u8],
+    ) -> Result<(), SessionError>;
+
+    async fn operator_session_exists(
+        &self,
+        pool: &chassis::PgPool,
+        token_hash: &[u8],
+    ) -> Result<bool, SessionError>;
 }
 
 pub async fn register(
@@ -363,21 +413,139 @@ pub async fn me(
     pool: &chassis::PgPool,
     store: &impl IdentityStore,
     token: &str,
-) -> Result<Profile, SessionError> {
-    let Some(session) = live_session(pool, store, token).await? else {
-        return Err(SessionError::Unauthenticated);
-    };
-    let mut tx = chassis::begin(pool, session.tenant_id).await.map_err(db)?;
-    let Some(account) = store.find_account(&mut tx, session.user_id).await? else {
-        return Err(SessionError::Unauthenticated);
-    };
+) -> Result<Me, SessionError> {
+    match authenticate(pool, store, token).await? {
+        Principal {
+            kind: PrincipalKind::Operator,
+            ..
+        } => Ok(Me::Operator),
+        Principal {
+            tenant_id: Some(tenant_id),
+            user_id: Some(user_id),
+            ..
+        } => {
+            let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+            let Some(account) = store.find_account(&mut tx, user_id).await? else {
+                return Err(SessionError::Unauthenticated);
+            };
+            tx.commit().await.map_err(db)?;
+            Ok(Me::Member(Profile {
+                user_id: account.user_id,
+                tenant_id,
+                email: account.email,
+                role: account.role,
+            }))
+        }
+        Principal { .. } => Err(SessionError::Unauthenticated),
+    }
+}
+
+pub async fn authenticate(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    token: &str,
+) -> Result<Principal, SessionError> {
+    let hash = sha256(token.as_bytes());
+    if let Some(session) = store.find_session(pool, &hash).await? {
+        return Ok(Principal {
+            kind: PrincipalKind::Member,
+            tenant_id: Some(session.tenant_id),
+            user_id: Some(session.user_id),
+        });
+    }
+    if store.operator_session_exists(pool, &hash).await? {
+        return Ok(Principal {
+            kind: PrincipalKind::Operator,
+            tenant_id: None,
+            user_id: None,
+        });
+    }
+    Err(SessionError::Unauthenticated)
+}
+
+pub async fn member_exists(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, SessionError> {
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    let found = store.find_account(&mut tx, user_id).await?.is_some();
     tx.commit().await.map_err(db)?;
-    Ok(Profile {
-        user_id: account.user_id,
-        tenant_id: session.tenant_id,
-        email: account.email,
-        role: account.role,
-    })
+    Ok(found)
+}
+
+pub async fn exchange_operator(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    presented: &str,
+) -> Result<IssuedOperator, SessionError> {
+    let Ok(expected) = std::env::var("OPERATOR_TOKEN") else {
+        return Err(SessionError::InvalidCredentials);
+    };
+    if expected.is_empty()
+        || presented.is_empty()
+        || sha256(presented.as_bytes()) != sha256(expected.as_bytes())
+    {
+        return Err(SessionError::InvalidCredentials);
+    }
+    let token = new_token();
+    store
+        .insert_operator_session(pool, Uuid::now_v7(), &sha256(token.as_bytes()))
+        .await?;
+    Ok(IssuedOperator { token })
+}
+
+pub async fn create_member(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    cmd: CreateMemberCommand,
+) -> Result<CreatedMember, SessionError> {
+    let fingerprint = member_fingerprint(&cmd);
+    let password_hash =
+        chassis::hash_password(cmd.password.as_str()).map_err(|_| SessionError::Password)?;
+    let mut tx = chassis::begin(pool, cmd.tenant_id).await.map_err(db)?;
+    store
+        .lock_scope(
+            &mut tx,
+            &format!("member\n{}\n{}", cmd.tenant_id, cmd.idempotency_key),
+        )
+        .await?;
+    if let Some(existing) = stored_member(&mut tx, &cmd.idempotency_key, &fingerprint).await? {
+        tx.commit().await.map_err(db)?;
+        return Ok(existing);
+    }
+    ensure_open(store, &mut tx, cmd.tenant_id).await?;
+    let Some(actor) = store.find_account(&mut tx, cmd.actor_id).await? else {
+        return Err(SessionError::Unauthenticated);
+    };
+    if actor.role != Role::Owner {
+        return Err(SessionError::Forbidden);
+    }
+    let created = CreatedMember {
+        user_id: Uuid::now_v7(),
+        tenant_id: cmd.tenant_id,
+        email: cmd.email.as_str().to_string(),
+        role: Role::Member.as_str().to_string(),
+    };
+    store
+        .insert_user(
+            &mut tx,
+            NewUser {
+                user_id: created.user_id,
+                tenant_id: cmd.tenant_id,
+                email: cmd.email.as_str(),
+                password_hash: &password_hash,
+                role: Role::Member,
+            },
+        )
+        .await?;
+    let body = serde_json::to_vec(&created).map_err(db)?;
+    chassis::store_idempotency(&mut tx, &cmd.idempotency_key, &fingerprint, &body)
+        .await
+        .map_err(idem)?;
+    tx.commit().await.map_err(db)?;
+    Ok(created)
 }
 
 pub async fn tenant(
@@ -424,6 +592,17 @@ async fn authenticated(
     live_session(pool, store, token)
         .await?
         .ok_or(SessionError::Unauthenticated)
+}
+
+pub async fn require_open_tenant(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    tenant_id: Uuid,
+) -> Result<(), SessionError> {
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    ensure_open(store, &mut tx, tenant_id).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(())
 }
 
 async fn ensure_open(
@@ -502,6 +681,33 @@ async fn insert_session(
         )
         .await?;
     Ok(token)
+}
+
+async fn stored_member(
+    tx: &mut Tx,
+    key: &str,
+    fingerprint: &[u8],
+) -> Result<Option<CreatedMember>, SessionError> {
+    match chassis::lookup_idempotency(tx, key, fingerprint)
+        .await
+        .map_err(idem)?
+    {
+        chassis::Idempotency::New => Ok(None),
+        chassis::Idempotency::Replay(body) => {
+            let created = serde_json::from_slice(&body).map_err(db)?;
+            Ok(Some(created))
+        }
+    }
+}
+
+fn member_fingerprint(cmd: &CreateMemberCommand) -> [u8; 32] {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "op": "create_member",
+        "email": cmd.email.as_str(),
+        "password": cmd.password.as_str(),
+    }))
+    .expect("fingerprint json");
+    sha256(&body)
 }
 
 fn fingerprint(cmd: &RegisterCommand) -> [u8; 32] {

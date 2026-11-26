@@ -12,6 +12,28 @@ pub fn routes() -> Router<chassis::PgPool> {
     crate::adapters::routes()
 }
 
+pub use crate::domain::PrincipalKind;
+pub use crate::usecase::{Principal, SessionError};
+
+pub async fn authenticate(pool: &chassis::PgPool, token: &str) -> Result<Principal, SessionError> {
+    crate::usecase::authenticate(pool, &crate::adapters::PgStore, token).await
+}
+
+pub async fn require_open_tenant(
+    pool: &chassis::PgPool,
+    tenant_id: uuid::Uuid,
+) -> Result<(), SessionError> {
+    crate::usecase::require_open_tenant(pool, &crate::adapters::PgStore, tenant_id).await
+}
+
+pub async fn member_exists(
+    pool: &chassis::PgPool,
+    tenant_id: uuid::Uuid,
+    user_id: uuid::Uuid,
+) -> Result<bool, SessionError> {
+    crate::usecase::member_exists(pool, &crate::adapters::PgStore, tenant_id, user_id).await
+}
+
 pub fn openapi_json() -> String {
     crate::adapters::openapi_json()
 }

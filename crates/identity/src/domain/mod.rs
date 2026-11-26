@@ -127,19 +127,39 @@ impl TenantName {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Owner,
+    Member,
 }
 
 impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Owner => "owner",
+            Self::Member => "member",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "owner" => Some(Self::Owner),
+            "member" => Some(Self::Member),
             _ => None,
+        }
+    }
+}
+
+/// Session principal. Owners and other tenant users are members.
+/// Operators are not created by registration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PrincipalKind {
+    Member,
+    Operator,
+}
+
+impl PrincipalKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Operator => "operator",
         }
     }
 }

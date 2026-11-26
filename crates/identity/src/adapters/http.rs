@@ -11,7 +11,10 @@ use uuid::Uuid;
 
 use super::PgStore;
 use crate::domain::{Email, Password, TenantName};
-use crate::usecase::{IssuedSession, LoginCommand, RegisterCommand, SessionError, TenantState};
+use crate::usecase::{
+    CreateMemberCommand, IssuedOperator, IssuedSession, LoginCommand, Me, RegisterCommand,
+    SessionError, TenantState,
+};
 
 const STORE: PgStore = PgStore;
 
@@ -21,6 +24,8 @@ pub fn routes() -> Router<chassis::PgPool> {
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/refresh", post(refresh))
+        .route("/auth/operator", post(exchange_operator))
+        .route("/tenants/{tenant}/members", post(create_member))
         .route("/me", get(me))
         .route("/tenants/{tenant_id}", get(show_tenant))
         .route("/tenants/{tenant_id}/freeze", post(freeze_tenant))
@@ -41,13 +46,33 @@ pub fn openapi_json() -> String {
     info(
         title = "Identity",
         version = "0.1.0",
-        description = "Register a tenant owner, sign in, and freeze a tenant."
+        description = "Register a tenant owner, add a member, sign in, and freeze a tenant."
     ),
-    paths(register, login, logout, refresh, me, show_tenant, freeze_tenant),
-    components(schemas(RegisterBody, LoginBody, SessionBody, MeBody, TenantBody, Problem)),
+    paths(
+        register,
+        login,
+        logout,
+        refresh,
+        exchange_operator,
+        create_member,
+        me,
+        show_tenant,
+        freeze_tenant
+    ),
+    components(schemas(
+        RegisterBody,
+        LoginBody,
+        SessionBody,
+        OperatorSessionBody,
+        MemberBody,
+        MemberCreatedBody,
+        MeBody,
+        TenantBody,
+        Problem
+    )),
     tags(
         (name = "auth", description = "Registration and session"),
-        (name = "tenants", description = "Tenant freeze")
+        (name = "tenants", description = "Tenant members and freeze")
     )
 )]
 struct ApiDoc;
@@ -80,12 +105,46 @@ struct SessionBody {
     email: String,
 }
 
+#[derive(Deserialize, ToSchema)]
+struct OperatorBody {
+    token: String,
+}
+
 #[derive(Serialize, ToSchema)]
-struct MeBody {
+struct OperatorSessionBody {
+    token: String,
+    token_type: &'static str,
+    kind: &'static str,
+}
+
+#[derive(Deserialize, ToSchema)]
+struct MemberBody {
+    #[schema(format = Email)]
+    email: String,
+    #[schema(format = Password)]
+    password: String,
+}
+
+#[derive(Serialize, ToSchema)]
+struct MemberCreatedBody {
     user_id: Uuid,
     tenant_id: Uuid,
     email: String,
     role: &'static str,
+    kind: &'static str,
+}
+
+#[derive(Serialize, ToSchema)]
+struct MeBody {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tenant_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -238,13 +297,141 @@ async fn me(State(pool): State<chassis::PgPool>, headers: HeaderMap) -> Response
         return failure(SessionError::Unauthenticated);
     };
     match crate::usecase::me(&pool, &STORE, &token).await {
-        Ok(profile) => Json(MeBody {
-            user_id: profile.user_id,
-            tenant_id: profile.tenant_id,
-            email: profile.email,
-            role: profile.role.as_str(),
+        Ok(Me::Operator) => Json(MeBody {
+            kind: "operator",
+            user_id: None,
+            tenant_id: None,
+            email: None,
+            role: None,
         })
         .into_response(),
+        Ok(Me::Member(profile)) => Json(MeBody {
+            kind: "member",
+            user_id: Some(profile.user_id),
+            tenant_id: Some(profile.tenant_id),
+            email: Some(profile.email),
+            role: Some(profile.role.as_str()),
+        })
+        .into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/operator",
+    tag = "auth",
+    request_body = OperatorBody,
+    responses(
+        (status = 200, description = "Operator session", body = OperatorSessionBody),
+        (status = 401, description = "Operator token was rejected", body = Problem, content_type = "application/problem+json")
+    )
+)]
+async fn exchange_operator(State(pool): State<chassis::PgPool>, body: Bytes) -> Response {
+    let parsed: OperatorBody = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                "request body is invalid",
+            );
+        }
+    };
+    match crate::usecase::exchange_operator(&pool, &STORE, &parsed.token).await {
+        Ok(issued) => Json(operator_body(issued)).into_response(),
+        Err(SessionError::InvalidCredentials) => problem(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "operator token was rejected",
+        ),
+        Err(err) => failure(err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/tenants/{tenant}/members",
+    tag = "auth",
+    params(
+        ("tenant" = Uuid, Path, description = "Tenant id"),
+        ("Authorization" = String, Header, description = "Bearer session of the tenant owner"),
+        ("Idempotency-Key" = String, Header, description = "Same key and same body returns the first member")
+    ),
+    request_body = MemberBody,
+    responses(
+        (status = 201, description = "Member of the tenant", body = MemberCreatedBody),
+        (status = 400, description = "Rejected input", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Missing or revoked bearer token", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Caller cannot add a member here", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Key already used for a different body, or email is taken", body = Problem, content_type = "application/problem+json")
+    )
+)]
+async fn create_member(
+    State(pool): State<chassis::PgPool>,
+    Path(tenant): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return failure(SessionError::Unauthenticated);
+    };
+    let principal = match crate::usecase::authenticate(&pool, &STORE, &token).await {
+        Ok(principal) => principal,
+        Err(err) => return failure(err),
+    };
+    let tenant_id = match Uuid::parse_str(tenant.trim()) {
+        Ok(tenant_id) => tenant_id,
+        Err(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                "tenant id must be a uuid",
+            );
+        }
+    };
+    if principal.kind != crate::domain::PrincipalKind::Member
+        || principal.tenant_id != Some(tenant_id)
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the caller is not allowed to add a member",
+        );
+    }
+    let Some(actor_id) = principal.user_id else {
+        return failure(SessionError::Unauthenticated);
+    };
+    let key = match idempotency_key(&headers) {
+        Ok(key) => key,
+        Err(err) => return reject(err),
+    };
+    let parsed: MemberBody = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                "request body is invalid",
+            );
+        }
+    };
+    let cmd = match member_command(key, tenant_id, actor_id, parsed) {
+        Ok(cmd) => cmd,
+        Err(err) => return reject(err),
+    };
+    match crate::usecase::create_member(&pool, &STORE, cmd).await {
+        Ok(created) => (
+            StatusCode::CREATED,
+            Json(MemberCreatedBody {
+                user_id: created.user_id,
+                tenant_id: created.tenant_id,
+                email: created.email,
+                role: "member",
+                kind: "member",
+            }),
+        )
+            .into_response(),
         Err(err) => failure(err),
     }
 }
@@ -317,6 +504,21 @@ fn register_command(key: String, body: RegisterBody) -> Result<RegisterCommand, 
     Ok(RegisterCommand {
         idempotency_key: key,
         tenant_name: TenantName::parse(&body.tenant_name).map_err(invalid)?,
+        email: Email::parse(&body.email).map_err(invalid)?,
+        password: Password::parse(&body.password).map_err(invalid)?,
+    })
+}
+
+fn member_command(
+    key: String,
+    tenant_id: Uuid,
+    actor_id: Uuid,
+    body: MemberBody,
+) -> Result<CreateMemberCommand, Rejected> {
+    Ok(CreateMemberCommand {
+        idempotency_key: key,
+        tenant_id,
+        actor_id,
         email: Email::parse(&body.email).map_err(invalid)?,
         password: Password::parse(&body.password).map_err(invalid)?,
     })
@@ -408,6 +610,14 @@ fn tenant_body(tenant: TenantState) -> TenantBody {
     }
 }
 
+fn operator_body(issued: IssuedOperator) -> OperatorSessionBody {
+    OperatorSessionBody {
+        token: issued.token,
+        token_type: "Bearer",
+        kind: "operator",
+    }
+}
+
 fn session_body(issued: IssuedSession) -> SessionBody {
     SessionBody {
         token: issued.token,
@@ -444,6 +654,16 @@ fn failure(err: SessionError) -> Response {
             StatusCode::UNAUTHORIZED,
             "unauthenticated",
             "bearer token is missing or no longer valid",
+        ),
+        SessionError::Forbidden => problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the caller is not allowed to add a member",
+        ),
+        SessionError::Conflict => problem(
+            StatusCode::CONFLICT,
+            "email_taken",
+            "email is already registered in this tenant",
         ),
         SessionError::IdempotencyMismatch => problem(
             StatusCode::CONFLICT,
