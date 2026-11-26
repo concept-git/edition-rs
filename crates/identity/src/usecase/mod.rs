@@ -15,6 +15,9 @@ pub use invite::*;
 
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
+pub const USER_REGISTERED: &str = "user.registered";
+pub const USER_ERASED: &str = "user.erased";
+
 #[derive(Debug)]
 pub enum SessionError {
     InvalidCredentials,
@@ -358,6 +361,14 @@ pub async fn register(
             },
         )
         .await?;
+    let registered = serde_json::to_vec(&serde_json::json!({
+        "user_id": user_id,
+        "email": cmd.email.as_str(),
+    }))
+    .map_err(db)?;
+    chassis::enqueue(&mut tx, USER_REGISTERED, &registered)
+        .await
+        .map_err(db)?;
     let token = insert_session(store, &mut tx, tenant_id, user_id).await?;
     store
         .insert_claim(&mut tx, &cmd.idempotency_key, tenant_id)
