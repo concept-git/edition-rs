@@ -21,7 +21,7 @@ async fn health() -> Json<Health> {
 }
 
 fn compose() -> (
-    platform::Platform,
+    chassis::Chassis,
     identity::Identity,
     access::Access,
     authoring::Authoring,
@@ -29,7 +29,7 @@ fn compose() -> (
     delivery::Delivery,
 ) {
     (
-        platform::Platform::boot(),
+        chassis::Chassis::boot(),
         identity::Identity::boot(),
         access::Access::boot(),
         authoring::Authoring::boot(),

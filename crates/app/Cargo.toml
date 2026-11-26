@@ -10,7 +10,7 @@ authoring = { path = "../authoring" }
 axum = "0.8"
 delivery = { path = "../delivery" }
 identity = { path = "../identity" }
-platform = { path = "../platform" }
+chassis = { path = "../chassis" }
 release = { path = "../release" }
 serde = { version = "1.0.229", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }

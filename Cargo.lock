@@ -13,9 +13,9 @@ dependencies = [
  "access",
  "authoring",
  "axum",
+ "chassis",
  "delivery",
  "identity",
- "platform",
  "release",
  "serde",
  "tokio",
@@ -88,6 +88,10 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "chassis"
+version = "0.1.0"
 
 [[package]]
 name = "delivery"
@@ -273,10 +277,6 @@ name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
-
-[[package]]
-name = "platform"
-version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"
