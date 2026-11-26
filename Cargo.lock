@@ -1611,6 +1611,7 @@ dependencies = [
  "axum",
  "chassis",
  "identity",
+ "object_store",
  "serde",
  "serde_json",
  "sha2",

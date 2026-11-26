@@ -1,5 +1,12 @@
 //! Retention, rollback, and the refusal to rewrite a release that was built.
 
+mod bundle;
+
+pub use bundle::{
+    Bundle, DraftEntry, JobProgress, ListedNode, ListedPage, TocPlace, from_listing, manifest,
+    progress, toc_places,
+};
+
 pub const RETAINED: usize = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18,9 +25,16 @@ impl PageFormat {
             _ => Err("page format is invalid"),
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::Html => "html",
+            Self::Text => "text",
+        }
+    }
 }
 
-#[allow(dead_code)]
 pub struct ContentHash(String);
 
 impl ContentHash {
@@ -34,6 +48,10 @@ impl ContentHash {
         } else {
             Err("content hash is invalid")
         }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 

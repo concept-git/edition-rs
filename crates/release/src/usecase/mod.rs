@@ -2,6 +2,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod bundle;
+
+pub use bundle::{
+    AttemptError, BundleView, ExportCommand, ExportJob, ImportCommand, ImportJob, IncomingEntry,
+    JobStore, ObjectBytes, RetryExport, RetryImport, export_space, import_bundle, read_export,
+    read_import, retry_export, retry_import,
+};
+
 use crate::domain::{self, Snapshot};
 
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
@@ -14,6 +22,9 @@ pub enum ReleaseError {
     Immutable,
     Invalid(&'static str),
     IdempotencyMismatch,
+    ImportRejected,
+    BundleIncomplete,
+    ObjectStore(String),
     Database(String),
 }
 
@@ -26,6 +37,9 @@ impl std::fmt::Display for ReleaseError {
             Self::Immutable => f.write_str("a built release cannot be changed"),
             Self::Invalid(detail) => f.write_str(detail),
             Self::IdempotencyMismatch => f.write_str("idempotency fingerprint mismatch"),
+            Self::ImportRejected => f.write_str("an authored space does not accept a bundle"),
+            Self::BundleIncomplete => f.write_str("bundle content is not in object storage"),
+            Self::ObjectStore(message) => f.write_str(message),
             Self::Database(message) => f.write_str(message),
         }
     }
@@ -353,7 +367,7 @@ async fn insert_copy(
     insert_views(store, tx, tenant_id, space_id, pages, toc).await
 }
 
-async fn insert_views(
+pub(super) async fn insert_views(
     store: &impl ReleaseStore,
     tx: &mut Tx,
     tenant_id: Uuid,
