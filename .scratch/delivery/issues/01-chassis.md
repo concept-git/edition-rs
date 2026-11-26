@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] `GET /health` 在 Postgres 能应答时返回 200，不能应答时返回 503
 - [ ] 错误响应是 RFC 9457 的 `application/problem+json`，`code` 为英文
