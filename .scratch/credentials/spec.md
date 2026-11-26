@@ -42,6 +42,17 @@ Bearer = Session { user, tenant }
 
 成员被删除后，他的管理令牌撤销。他签发的接口令牌还在，签发人被清掉，哈希被换掉。审计里迟到的事件不能再认出这个人。事实由身份在自己的事务里写入 outbox。
 
+## 包
+
+业务概念和基础技能分成独立 crate。概念不知道数据库、HTTP 和算法库。技能不知道管理令牌或接口令牌。
+
+- `crates/concepts/credential`，包名 `credential`。只有标准库和 `uuid`。放两种范围、Bearer、签发、撤销、匿名化的规则。
+- `crates/skills/bearer`，包名 `bearer`。把不透明令牌收成哈希并比对。不知道令牌种类。
+- `identity` 依赖这两个包和 `chassis`。用例、HTTP、Postgres 留在这里。
+- `chassis` 继续只做租户事务、幂等、outbox、argon2 与 aes-gcm。不认识凭据。
+
+已有模块里的 `domain` 目录这次不动。新的凭据概念和新的令牌哈希技能用上面两个 crate。
+
 ## 做法
 
-集成分支是 `credentials`。持久化测试连真实 Postgres，库没起来时失败。先写会失败的行为测试。`domain` 只依赖标准库。
+集成分支是 `credentials`。持久化测试连真实 Postgres，库没起来时失败。先写会失败的行为测试。
