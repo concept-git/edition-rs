@@ -5,7 +5,10 @@ use uuid::Uuid;
 
 use crate::domain::{self, DraftEntry, TocPlace};
 
-use super::{PageView, ReleaseError, ReleaseStore, TocView, Tx, database, insert_views, read_err};
+use super::{
+    DriftStore, PageView, ReleaseError, ReleaseStore, TocView, Tx, database, insert_views,
+    read_err, record_baseline, reject_unconfirmed, unconfirmed_drift,
+};
 
 pub struct ImportCommand {
     pub idempotency_key: String,
@@ -152,11 +155,23 @@ pub async fn import_bundle(
     pool: &chassis::PgPool,
     releases: &impl ReleaseStore,
     jobs: &impl JobStore,
+    drift: &impl DriftStore,
     objects: &impl ObjectBytes,
     cmd: ImportCommand,
 ) -> Result<BundleView, AttemptError> {
     let bundle = domain::manifest(drafts(&cmd.entries)).map_err(invalid)?;
     require_synced(pool, cmd.tenant_id, cmd.space_id).await?;
+    if let Some(drift_id) = unconfirmed_drift(pool, drift, cmd.tenant_id, cmd.space_id)
+        .await
+        .map_err(|error| attempt(None, None, None, error))?
+    {
+        return Err(attempt(
+            None,
+            None,
+            None,
+            ReleaseError::DriftUnconfirmed(drift_id),
+        ));
+    }
     require_bytes(objects, &bundle).await?;
     let hash = store_manifest(objects, &bundle).await?;
     let import_id = open_import(pool, jobs, &cmd, &hash).await?;
@@ -164,6 +179,7 @@ pub async fn import_bundle(
         pool,
         releases,
         jobs,
+        drift,
         objects,
         cmd.tenant_id,
         cmd.space_id,
@@ -177,6 +193,7 @@ pub async fn retry_import(
     pool: &chassis::PgPool,
     releases: &impl ReleaseStore,
     jobs: &impl JobStore,
+    drift: &impl DriftStore,
     objects: &impl ObjectBytes,
     cmd: RetryImport,
 ) -> Result<BundleView, AttemptError> {
@@ -196,6 +213,7 @@ pub async fn retry_import(
         pool,
         releases,
         jobs,
+        drift,
         objects,
         cmd.tenant_id,
         cmd.space_id,
@@ -289,6 +307,7 @@ async fn finish_import(
     pool: &chassis::PgPool,
     releases: &impl ReleaseStore,
     jobs: &impl JobStore,
+    drift: &impl DriftStore,
     objects: &impl ObjectBytes,
     tenant_id: Uuid,
     space_id: Uuid,
@@ -296,7 +315,7 @@ async fn finish_import(
     bundle: &domain::Bundle,
 ) -> Result<BundleView, AttemptError> {
     let release_id = match ensure_release(
-        pool, releases, jobs, objects, tenant_id, space_id, import_id, bundle,
+        pool, releases, jobs, drift, objects, tenant_id, space_id, import_id, bundle,
     )
     .await
     {
@@ -336,6 +355,7 @@ async fn ensure_release(
     pool: &chassis::PgPool,
     releases: &impl ReleaseStore,
     jobs: &impl JobStore,
+    drift: &impl DriftStore,
     objects: &impl ObjectBytes,
     tenant_id: Uuid,
     space_id: Uuid,
@@ -362,10 +382,12 @@ async fn ensure_release(
         tx.commit().await.map_err(database)?;
         return Ok(release_id);
     }
+    reject_unconfirmed(drift, &mut tx, tenant_id, space_id).await?;
     let (pages, toc) = materialize(bundle)?;
     let view = insert_views(releases, &mut tx, tenant_id, space_id, pages, toc).await?;
     jobs.set_import_release(&mut tx, import_id, view.release_id)
         .await?;
+    record_baseline(drift, &mut tx, tenant_id, space_id).await?;
     tx.commit().await.map_err(database)?;
     Ok(view.release_id)
 }

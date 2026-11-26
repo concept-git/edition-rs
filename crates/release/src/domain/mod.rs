@@ -1,11 +1,13 @@
 //! Retention, rollback, and the refusal to rewrite a release that was built.
 
 mod bundle;
+mod drift;
 
 pub use bundle::{
     Bundle, DraftEntry, JobProgress, ListedNode, ListedPage, TocPlace, from_listing, manifest,
     progress, toc_places,
 };
+pub use drift::{Drift, blocks_import, confirm_seen, note_hotfix};
 
 pub const RETAINED: usize = 7;
 

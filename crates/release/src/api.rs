@@ -137,6 +137,21 @@ impl authoring::PageSaveFollow for AuthoredFollow {
                     );
                 }
             }
+            if let Err(err) = crate::usecase::note_synced_save(
+                pool,
+                &crate::adapters::PgStore,
+                tenant_id,
+                space_id,
+            )
+            .await
+            {
+                tracing::warn!(
+                    %tenant_id,
+                    %space_id,
+                    error = %err,
+                    "page save did not record import drift"
+                );
+            }
         })
     }
 }

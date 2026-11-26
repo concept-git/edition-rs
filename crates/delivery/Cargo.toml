@@ -11,6 +11,7 @@ axum = "0.8"
 chassis = { path = "../chassis" }
 hickory-resolver = { version = "0.25", default-features = false, features = ["tokio", "system-config"] }
 identity = { path = "../identity" }
+meilisearch-sdk = { version = "0.33", default-features = false, features = ["reqwest", "tls"] }
 release = { path = "../release" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

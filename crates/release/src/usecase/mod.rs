@@ -3,11 +3,16 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 mod bundle;
+mod drift;
 
 pub use bundle::{
     AttemptError, BundleView, ExportCommand, ExportJob, ImportCommand, ImportJob, IncomingEntry,
     JobStore, ObjectBytes, RetryExport, RetryImport, export_space, import_bundle, read_export,
     read_import, retry_export, retry_import,
+};
+pub use drift::{
+    ConfirmDrift, DriftRecord, DriftStore, confirm_drift, note_synced_save, record_baseline,
+    reject_unconfirmed, unconfirmed_drift,
 };
 
 use crate::domain::{self, Snapshot};
@@ -26,6 +31,8 @@ pub enum ReleaseError {
     BundleIncomplete,
     ObjectStore(String),
     Database(String),
+    DriftUnconfirmed(Uuid),
+    DriftNotSeen,
 }
 
 impl std::fmt::Display for ReleaseError {
@@ -41,6 +48,10 @@ impl std::fmt::Display for ReleaseError {
             Self::BundleIncomplete => f.write_str("bundle content is not in object storage"),
             Self::ObjectStore(message) => f.write_str(message),
             Self::Database(message) => f.write_str(message),
+            Self::DriftUnconfirmed(_) => f.write_str("a hotfix drifted from the last import"),
+            Self::DriftNotSeen => {
+                f.write_str("confirmation does not cover the drift that was seen")
+            }
         }
     }
 }

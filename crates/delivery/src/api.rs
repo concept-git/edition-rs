@@ -17,6 +17,8 @@ pub fn routes() -> Router<chassis::PgPool> {
     crate::adapters::routes()
 }
 
+pub use crate::adapters::Search;
+
 pub fn routes_with<D, C>(dns: D, certificates: C) -> Router<chassis::PgPool>
 where
     D: DnsLookup + Clone + Send + Sync + 'static,

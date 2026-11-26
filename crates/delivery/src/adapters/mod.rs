@@ -6,12 +6,15 @@ mod mount_http;
 mod mount_store;
 mod postgres;
 mod probe;
+mod search;
+mod search_http;
 
 use axum::Router;
 
 use crate::usecase::{CertificateCheck, DnsLookup};
 pub(crate) use postgres::{PgStore, migrate};
 pub use probe::{HickoryDns, RustlsCertificates};
+pub use search::Search;
 
 pub(crate) fn routes() -> Router<chassis::PgPool> {
     routes_with(HickoryDns, RustlsCertificates)

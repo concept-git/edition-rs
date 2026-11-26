@@ -59,6 +59,7 @@ pub fn router(pool: chassis::PgPool) -> Router {
         &dir,
         delivery::HickoryDns,
         delivery::RustlsCertificates,
+        delivery::Search::open_default(),
     )
 }
 
@@ -68,6 +69,21 @@ pub fn router_with_object_dir(pool: chassis::PgPool, object_dir: &Path) -> Route
         object_dir,
         delivery::HickoryDns,
         delivery::RustlsCertificates,
+        delivery::Search::open_default(),
+    )
+}
+
+pub fn router_with_object_dir_and_search(
+    pool: chassis::PgPool,
+    object_dir: &Path,
+    search_url: &str,
+) -> Router {
+    router_with(
+        pool,
+        object_dir,
+        delivery::HickoryDns,
+        delivery::RustlsCertificates,
+        delivery::Search::open(search_url),
     )
 }
 
@@ -81,7 +97,13 @@ where
     D: delivery::DnsLookup + Clone + Send + Sync + 'static,
     C: delivery::CertificateCheck + Clone + Send + Sync + 'static,
 {
-    router_with(pool, object_dir, dns, certificates)
+    router_with(
+        pool,
+        object_dir,
+        dns,
+        certificates,
+        delivery::Search::open_default(),
+    )
 }
 
 fn object_dir() -> PathBuf {
@@ -90,7 +112,13 @@ fn object_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("edition-rs-objects"))
 }
 
-fn router_with<D, C>(pool: chassis::PgPool, object_dir: &Path, dns: D, certificates: C) -> Router
+fn router_with<D, C>(
+    pool: chassis::PgPool,
+    object_dir: &Path,
+    dns: D,
+    certificates: C,
+    search: delivery::Search,
+) -> Router
 where
     D: delivery::DnsLookup + Clone + Send + Sync + 'static,
     C: delivery::CertificateCheck + Clone + Send + Sync + 'static,
@@ -109,6 +137,7 @@ where
         .merge(audit::routes())
         .layer(Extension(bundles))
         .layer(Extension(objects))
+        .layer(Extension(search))
         .layer(Extension(follow))
         .layer(Extension(after))
         .with_state(pool)
@@ -117,6 +146,7 @@ where
 async fn health(
     State(pool): State<chassis::PgPool>,
     Extension(objects): Extension<authoring::Objects>,
+    Extension(search): Extension<delivery::Search>,
 ) -> Response {
     if let Err(err) = chassis::postgres_answers(&pool).await {
         tracing::warn!(error = %err, "postgres health check failed");
@@ -132,6 +162,14 @@ async fn health(
             StatusCode::SERVICE_UNAVAILABLE,
             "object_store_unavailable",
             "object storage did not answer",
+        );
+    }
+    if !search.ready().await {
+        tracing::warn!("search health check failed");
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "search_unavailable",
+            "search did not answer",
         );
     }
     (StatusCode::OK, Json(HealthBody { status: "ok" })).into_response()
