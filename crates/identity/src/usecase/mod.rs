@@ -46,7 +46,7 @@ impl std::fmt::Display for SessionError {
             Self::Conflict => f.write_str("conflict"),
             Self::IdempotencyMismatch => f.write_str("idempotency fingerprint mismatch"),
             Self::InsufficientScope => f.write_str("insufficient scope"),
-            Self::NotFound => f.write_str("machine token was not found"),
+            Self::NotFound => f.write_str("management token was not found"),
             Self::Password => f.write_str("password hash error"),
             Self::Database(message) => f.write_str(message),
         }
@@ -88,9 +88,11 @@ pub struct Principal {
     pub tenant_id: Option<Uuid>,
     pub user_id: Option<Uuid>,
     pub credential: Credential,
+    /// Set when this caller is a management credential. Sessions leave it empty.
+    pub credential_id: Option<Uuid>,
 }
 
-/// A member session clears every scope. A machine token must carry `scope`.
+/// A member session clears every scope. A management credential must carry `scope`.
 pub fn require_scope(
     principal: &Principal,
     scope: CommandScope,
@@ -267,27 +269,38 @@ pub trait IdentityStore {
         token_hash: &[u8],
     ) -> Result<bool, SessionError>;
 
-    async fn insert_machine_token(
+    async fn insert_management_credential(
         &self,
         tx: &mut Tx,
-        token: &NewMachineToken<'_>,
+        credential: &NewManagementCredential<'_>,
     ) -> Result<(), SessionError>;
 
-    async fn find_machine_token(
+    async fn find_management_credential(
         &self,
         pool: &chassis::PgPool,
         token_hash: &[u8],
-    ) -> Result<Option<MachineTokenRecord>, SessionError>;
+    ) -> Result<Option<ManagementCredentialRecord>, SessionError>;
 
-    async fn revoke_machine_token(
+    async fn list_management_credentials(
         &self,
         tx: &mut Tx,
         user_id: Uuid,
+    ) -> Result<Vec<ManagementCredentialMeta>, SessionError>;
+
+    async fn find_credential(
+        &self,
+        tx: &mut Tx,
+        token_id: Uuid,
+    ) -> Result<Option<CredentialRow>, SessionError>;
+
+    async fn mark_credential_revoked(
+        &self,
+        tx: &mut Tx,
         token_id: Uuid,
     ) -> Result<bool, SessionError>;
 }
 
-pub struct NewMachineToken<'a> {
+pub struct NewManagementCredential<'a> {
     pub token_id: Uuid,
     pub tenant_id: Uuid,
     pub user_id: Uuid,
@@ -295,21 +308,37 @@ pub struct NewMachineToken<'a> {
     pub scopes: &'a [String],
 }
 
-pub struct MachineTokenRecord {
+pub struct ManagementCredentialRecord {
+    pub token_id: Uuid,
     pub tenant_id: Uuid,
     pub user_id: Uuid,
     pub scopes: Vec<String>,
 }
 
-pub struct IssueMachineToken {
-    pub idempotency_key: String,
-    pub tenant_id: Uuid,
+pub struct ManagementCredentialMeta {
+    pub token_id: Uuid,
     pub user_id: Uuid,
-    pub scopes: ScopeSet,
+    pub scopes: Vec<String>,
+    pub revoked: bool,
+}
+
+pub struct CredentialRow {
+    pub token_id: Uuid,
+    pub tenant_id: Uuid,
+    pub user_id: Option<Uuid>,
+    pub space_id: Option<Uuid>,
+    pub kind: String,
+    pub revoked: bool,
+}
+
+pub struct IssueManagementToken {
+    pub idempotency_key: String,
+    pub issuer: credential::Bearer,
+    pub scopes: credential::ManagementScopes,
 }
 
 #[derive(Serialize, Deserialize)]
-pub struct IssuedMachineToken {
+pub struct IssuedManagementToken {
     pub token: String,
     pub token_id: Uuid,
     pub tenant_id: Uuid,
@@ -607,72 +636,118 @@ pub async fn authenticate(
             tenant_id: Some(session.tenant_id),
             user_id: Some(session.user_id),
             credential: Credential::Session,
+            credential_id: None,
         });
     }
-    if let Some(machine) = store.find_machine_token(pool, &hash).await? {
-        let scopes = ScopeSet::parse(&machine.scopes).map_err(|detail| {
-            SessionError::Database(format!("machine token scopes are invalid: {detail}"))
-        })?;
+    let hash = bearer::hash(token.as_bytes());
+    if let Some(found) = store
+        .find_management_credential(pool, hash.as_bytes())
+        .await?
+    {
+        let scopes = management_scopes(&found.scopes)?;
         return Ok(Principal {
             kind: PrincipalKind::Member,
-            tenant_id: Some(machine.tenant_id),
-            user_id: Some(machine.user_id),
+            tenant_id: Some(found.tenant_id),
+            user_id: Some(found.user_id),
             credential: Credential::Machine(scopes),
+            credential_id: Some(found.token_id),
         });
     }
-    if store.operator_session_exists(pool, &hash).await? {
+    if store
+        .operator_session_exists(pool, &sha256(token.as_bytes()))
+        .await?
+    {
         return Ok(Principal {
             kind: PrincipalKind::Operator,
             tenant_id: None,
             user_id: None,
             credential: Credential::Session,
+            credential_id: None,
         });
     }
     Err(SessionError::Unauthenticated)
 }
 
-pub async fn issue_machine_token(
+pub fn management_issuer(principal: &Principal) -> Result<credential::Bearer, SessionError> {
+    let (Some(user), Some(tenant)) = (principal.user_id, principal.tenant_id) else {
+        return Err(SessionError::Unauthenticated);
+    };
+    match principal.credential {
+        Credential::Session => Ok(credential::Bearer::Session { user, tenant }),
+        Credential::Machine(scopes) => {
+            let names = scopes.names();
+            let scopes =
+                credential::ManagementScopes::parse(names.iter().copied()).map_err(|err| {
+                    SessionError::Database(format!(
+                        "management scopes are invalid: {}",
+                        err.as_str()
+                    ))
+                })?;
+            let Some(token) = principal.credential_id else {
+                return Err(SessionError::Unauthenticated);
+            };
+            Ok(credential::Bearer::Management {
+                token,
+                user,
+                tenant,
+                scopes,
+            })
+        }
+    }
+}
+
+pub async fn issue_management_token(
     pool: &chassis::PgPool,
     store: &impl IdentityStore,
-    cmd: IssueMachineToken,
-) -> Result<IssuedMachineToken, SessionError> {
-    let fingerprint = token_fingerprint(cmd.scopes);
-    let mut tx = chassis::begin(pool, cmd.tenant_id).await.map_err(db)?;
+    cmd: IssueManagementToken,
+) -> Result<IssuedManagementToken, SessionError> {
+    let grant = credential::issue_management(&cmd.issuer, cmd.scopes)
+        .map_err(|_| SessionError::InsufficientScope)?;
+    let fingerprint = token_fingerprint(grant.scopes);
+    let mut tx = chassis::begin(pool, grant.tenant).await.map_err(db)?;
     store
         .lock_scope(
             &mut tx,
-            &format!("machine-token\n{}\n{}", cmd.tenant_id, cmd.idempotency_key),
+            &format!(
+                "management-token\n{}\n{}",
+                grant.tenant, cmd.idempotency_key
+            ),
         )
         .await?;
     if let Some(existing) = stored_token(&mut tx, &cmd.idempotency_key, &fingerprint).await? {
         tx.commit().await.map_err(db)?;
         return Ok(existing);
     }
-    ensure_open(store, &mut tx, cmd.tenant_id).await?;
-    if store.find_account(&mut tx, cmd.user_id).await?.is_none() {
+    ensure_open(store, &mut tx, grant.tenant).await?;
+    if store.find_account(&mut tx, grant.user).await?.is_none() {
         return Err(SessionError::Unauthenticated);
     }
     let token = new_token();
     let token_id = Uuid::now_v7();
-    let scopes: Vec<String> = cmd.scopes.names().into_iter().map(str::to_string).collect();
-    let hash = sha256(token.as_bytes());
+    let scopes: Vec<String> = grant
+        .scopes
+        .names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let hash = bearer::hash(token.as_bytes());
     store
-        .insert_machine_token(
+        .insert_management_credential(
             &mut tx,
-            &NewMachineToken {
+            &NewManagementCredential {
                 token_id,
-                tenant_id: cmd.tenant_id,
-                user_id: cmd.user_id,
-                token_hash: &hash,
+                tenant_id: grant.tenant,
+                user_id: grant.user,
+                token_hash: hash.as_bytes(),
                 scopes: &scopes,
             },
         )
         .await?;
-    let issued = IssuedMachineToken {
+    let issued = IssuedManagementToken {
         token,
         token_id,
-        tenant_id: cmd.tenant_id,
-        user_id: cmd.user_id,
+        tenant_id: grant.tenant,
+        user_id: grant.user,
         scopes,
     };
     let body = serde_json::to_vec(&issued).map_err(db)?;
@@ -683,21 +758,55 @@ pub async fn issue_machine_token(
     Ok(issued)
 }
 
-pub async fn revoke_machine_token(
+pub async fn list_management_tokens(
     pool: &chassis::PgPool,
     store: &impl IdentityStore,
     tenant_id: Uuid,
     user_id: Uuid,
-    token_id: Uuid,
-) -> Result<(), SessionError> {
+) -> Result<Vec<ManagementCredentialMeta>, SessionError> {
     let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
-    ensure_open(store, &mut tx, tenant_id).await?;
-    let revoked = store
-        .revoke_machine_token(&mut tx, user_id, token_id)
+    let tokens = store.list_management_credentials(&mut tx, user_id).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(tokens)
+}
+
+pub async fn revoke_management_token(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    issuer: credential::Bearer,
+    token_id: Uuid,
+    idempotency_key: &str,
+) -> Result<(), SessionError> {
+    let tenant_id = match issuer {
+        credential::Bearer::Session { tenant, .. }
+        | credential::Bearer::Management { tenant, .. } => tenant,
+        credential::Bearer::Api { .. } => return Err(SessionError::NotFound),
+    };
+    let fingerprint = revoke_fingerprint(token_id);
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    store
+        .lock_scope(
+            &mut tx,
+            &format!("management-revoke\n{tenant_id}\n{idempotency_key}"),
+        )
         .await?;
+    if stored_revoke(&mut tx, idempotency_key, &fingerprint).await? {
+        tx.commit().await.map_err(db)?;
+        return Ok(());
+    }
+    ensure_open(store, &mut tx, tenant_id).await?;
+    let Some(row) = store.find_credential(&mut tx, token_id).await? else {
+        return Err(SessionError::NotFound);
+    };
+    let stored = stored_credential(&row)?;
+    credential::revoke(&issuer, stored).map_err(|_| SessionError::NotFound)?;
+    let revoked = store.mark_credential_revoked(&mut tx, token_id).await?;
     if !revoked {
         return Err(SessionError::NotFound);
     }
+    chassis::store_idempotency(&mut tx, idempotency_key, &fingerprint, b"revoked")
+        .await
+        .map_err(idem)?;
     tx.commit().await.map_err(db)?;
     Ok(())
 }
@@ -942,7 +1051,7 @@ async fn stored_token(
     tx: &mut Tx,
     key: &str,
     fingerprint: &[u8],
-) -> Result<Option<IssuedMachineToken>, SessionError> {
+) -> Result<Option<IssuedManagementToken>, SessionError> {
     match chassis::lookup_idempotency(tx, key, fingerprint)
         .await
         .map_err(idem)?
@@ -955,13 +1064,63 @@ async fn stored_token(
     }
 }
 
-fn token_fingerprint(scopes: ScopeSet) -> [u8; 32] {
+async fn stored_revoke(tx: &mut Tx, key: &str, fingerprint: &[u8]) -> Result<bool, SessionError> {
+    match chassis::lookup_idempotency(tx, key, fingerprint)
+        .await
+        .map_err(idem)?
+    {
+        chassis::Idempotency::New => Ok(false),
+        chassis::Idempotency::Replay(_) => Ok(true),
+    }
+}
+
+fn token_fingerprint(scopes: credential::ManagementScopes) -> [u8; 32] {
     let body = serde_json::to_vec(&serde_json::json!({
-        "op": "issue_machine_token",
+        "op": "issue_management_token",
         "scopes": scopes.names(),
     }))
     .expect("fingerprint json");
     sha256(&body)
+}
+
+fn revoke_fingerprint(token_id: Uuid) -> [u8; 32] {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "op": "revoke_management_token",
+        "token_id": token_id,
+    }))
+    .expect("fingerprint json");
+    sha256(&body)
+}
+
+fn management_scopes(names: &[String]) -> Result<ScopeSet, SessionError> {
+    let parsed =
+        credential::ManagementScopes::parse(names.iter().map(String::as_str)).map_err(|err| {
+            SessionError::Database(format!("management scopes are invalid: {}", err.as_str()))
+        })?;
+    let canonical: Vec<String> = parsed.names().into_iter().map(str::to_string).collect();
+    ScopeSet::parse(&canonical).map_err(|detail| {
+        SessionError::Database(format!("management scopes are invalid: {detail}"))
+    })
+}
+
+fn stored_credential(row: &CredentialRow) -> Result<credential::StoredCredential, SessionError> {
+    let kind = match row.kind.as_str() {
+        "management" => credential::Kind::Management,
+        "api" => credential::Kind::Api,
+        other => {
+            return Err(SessionError::Database(format!(
+                "credential kind is invalid: {other}"
+            )));
+        }
+    };
+    Ok(credential::StoredCredential {
+        kind,
+        token: row.token_id,
+        tenant: row.tenant_id,
+        user: row.user_id,
+        space: row.space_id,
+        revoked: row.revoked,
+    })
 }
 
 fn member_fingerprint(cmd: &CreateMemberCommand) -> [u8; 32] {

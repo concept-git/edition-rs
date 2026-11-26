@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/app",
     "crates/chassis",
+    "crates/concepts/credential",
+    "crates/skills/bearer",
     "crates/identity",
     "crates/access",
     "crates/authoring",

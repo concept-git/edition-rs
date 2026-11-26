@@ -451,7 +451,7 @@ pub(super) async fn manager(
     {
         return Err(problem(
             StatusCode::FORBIDDEN,
-            "insufficient_scope",
+            "scope_denied",
             "this token cannot call delivery commands",
         ));
     }

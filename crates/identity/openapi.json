@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Identity",
-    "description": "Register a tenant owner, add a member, sign in, freeze a tenant, invite people onto a team, and issue a revocable machine token.",
+    "description": "Register a tenant owner, add a member, sign in, freeze a tenant, invite people onto a team, and issue a revocable management token.",
     "version": "0.1.0"
   },
   "paths": {
@@ -1175,7 +1175,66 @@
         }
       }
     },
-    "/tenants/{tenant}/tokens": {
+    "/tenants/{tenant}/tokens/management": {
+      "get": {
+        "tags": [
+          "tokens"
+        ],
+        "operationId": "list_tokens",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "path",
+            "description": "Tenant id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "description": "Bearer session of a tenant member",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Management token metadata. The secret and its hash are omitted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenListBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or revoked bearer token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller is not a member or lacks the identity scope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      },
       "post": {
         "tags": [
           "tokens"
@@ -1223,7 +1282,7 @@
         },
         "responses": {
           "201": {
-            "description": "Opaque machine token. The secret is not stored.",
+            "description": "Opaque management token. The secret is not stored.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1253,7 +1312,7 @@
             }
           },
           "403": {
-            "description": "Caller is not a member, lacks the identity scope, or the tenant is frozen",
+            "description": "Caller is not a member, lacks authority for the scopes, or the tenant is frozen",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1275,8 +1334,8 @@
         }
       }
     },
-    "/tenants/{tenant}/tokens/{token}": {
-      "delete": {
+    "/tenants/{tenant}/tokens/management/{token}/revoke": {
+      "post": {
         "tags": [
           "tokens"
         ],
@@ -1295,7 +1354,7 @@
           {
             "name": "token",
             "in": "path",
-            "description": "Machine token id",
+            "description": "Management token id",
             "required": true,
             "schema": {
               "type": "string",
@@ -1306,6 +1365,15 @@
             "name": "Authorization",
             "in": "header",
             "description": "Bearer session of the member who issued the token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Same key returns the first revocation",
             "required": true,
             "schema": {
               "type": "string"
@@ -1348,6 +1416,16 @@
           },
           "404": {
             "description": "Token was not found for this member",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Key already used for a different revocation",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1812,6 +1890,48 @@
           }
         }
       },
+      "TokenListBody": {
+        "type": "object",
+        "required": [
+          "tokens"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TokenMetaBody"
+            }
+          }
+        }
+      },
+      "TokenMetaBody": {
+        "type": "object",
+        "required": [
+          "token_id",
+          "user_id",
+          "scopes",
+          "revoked"
+        ],
+        "properties": {
+          "revoked": {
+            "type": "boolean"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "token_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "user_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "TransferBody": {
         "type": "object",
         "required": [
@@ -1845,7 +1965,7 @@
     },
     {
       "name": "tokens",
-      "description": "Revocable machine tokens"
+      "description": "Revocable management tokens"
     }
   ]
 }

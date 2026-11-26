@@ -323,7 +323,7 @@ async fn member(
     if !principal.credential.allows(identity::CommandScope::Audit) {
         return Err(problem(
             StatusCode::FORBIDDEN,
-            "insufficient_scope",
+            "scope_denied",
             "this token cannot call audit commands",
         ));
     }

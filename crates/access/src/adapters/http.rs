@@ -155,7 +155,7 @@ async fn grant_member(
     {
         return problem(
             StatusCode::FORBIDDEN,
-            "insufficient_scope",
+            "scope_denied",
             "this token cannot call identity commands",
         );
     }
@@ -274,7 +274,7 @@ async fn grant_site(
     {
         return problem(
             StatusCode::FORBIDDEN,
-            "insufficient_scope",
+            "scope_denied",
             "this token cannot call identity commands",
         );
     }

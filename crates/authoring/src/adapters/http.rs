@@ -333,7 +333,7 @@ pub(super) async fn caller(
     if !principal.credential.allows(identity::CommandScope::Content) {
         return Err(problem(
             StatusCode::FORBIDDEN,
-            "insufficient_scope",
+            "scope_denied",
             "this token cannot call content commands",
         ));
     }

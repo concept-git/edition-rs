@@ -48,7 +48,7 @@ pub fn openapi_json() -> String {
     info(
         title = "Identity",
         version = "0.1.0",
-        description = "Register a tenant owner, add a member, sign in, freeze a tenant, invite people onto a team, and issue a revocable machine token."
+        description = "Register a tenant owner, add a member, sign in, freeze a tenant, invite people onto a team, and issue a revocable management token."
     ),
     paths(
         register,
@@ -61,6 +61,7 @@ pub fn openapi_json() -> String {
         show_tenant,
         freeze_tenant,
         super::token_http::issue_token,
+        super::token_http::list_tokens,
         super::token_http::revoke_token,
         super::team_http::create_team,
         super::team_http::list_members,
@@ -92,14 +93,16 @@ pub fn openapi_json() -> String {
         super::team_http::TransferBody,
         super::team_http::OwnershipBody,
         super::token_http::IssueTokenBody,
-        super::token_http::TokenBody
+        super::token_http::TokenBody,
+        super::token_http::TokenMetaBody,
+        super::token_http::TokenListBody
     )),
     tags(
         (name = "auth", description = "Registration and session"),
         (name = "tenants", description = "Tenant members and freeze"),
         (name = "teams", description = "Teams, membership, and ownership"),
         (name = "invitations", description = "Invite a person onto a team"),
-        (name = "tokens", description = "Revocable machine tokens")
+        (name = "tokens", description = "Revocable management tokens")
     )
 )]
 struct ApiDoc;
@@ -695,13 +698,13 @@ pub(super) fn failure(err: SessionError) -> Response {
         ),
         SessionError::InsufficientScope => problem(
             StatusCode::FORBIDDEN,
-            "insufficient_scope",
+            "scope_denied",
             "this token cannot call identity commands",
         ),
         SessionError::NotFound => problem(
             StatusCode::NOT_FOUND,
             "token_not_found",
-            "machine token was not found",
+            "management token was not found",
         ),
         SessionError::Conflict => problem(
             StatusCode::CONFLICT,

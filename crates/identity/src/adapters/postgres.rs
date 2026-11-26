@@ -3,9 +3,9 @@ use uuid::Uuid;
 
 use crate::domain::{FailureCount, Role, TenantAccess};
 use crate::usecase::{
-    Account, Credentials, IdentityStore, InvitationRecord, InviteError, InviteStore, LockedUser,
-    MachineTokenRecord, MemberView, NewInvitation, NewMachineToken, NewSession, NewUser,
-    SessionError, SessionRecord, TenantState, Tx,
+    Account, CredentialRow, Credentials, IdentityStore, InvitationRecord, InviteError, InviteStore,
+    LockedUser, ManagementCredentialMeta, ManagementCredentialRecord, MemberView, NewInvitation,
+    NewManagementCredential, NewSession, NewUser, SessionError, SessionRecord, TenantState, Tx,
 };
 
 #[derive(Clone, Copy)]
@@ -342,68 +342,126 @@ impl IdentityStore for PgStore {
         Ok(found.is_some())
     }
 
-    async fn insert_machine_token(
+    async fn insert_management_credential(
         &self,
         tx: &mut Tx,
-        token: &NewMachineToken<'_>,
+        credential: &NewManagementCredential<'_>,
     ) -> Result<(), SessionError> {
         sqlx::query(
-            "INSERT INTO identity.machine_tokens
-                (token_id, tenant_id, user_id, token_hash, scopes)
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO identity.credentials
+                (token_id, tenant_id, user_id, kind, token_hash, scopes)
+             VALUES ($1, $2, $3, 'management', $4, $5)",
         )
-        .bind(token.token_id)
-        .bind(token.tenant_id)
-        .bind(token.user_id)
-        .bind(token.token_hash)
-        .bind(token.scopes)
+        .bind(credential.token_id)
+        .bind(credential.tenant_id)
+        .bind(credential.user_id)
+        .bind(credential.token_hash)
+        .bind(credential.scopes)
         .execute(&mut **tx)
         .await
         .map_err(db)?;
         Ok(())
     }
 
-    async fn find_machine_token(
+    async fn find_management_credential(
         &self,
         pool: &chassis::PgPool,
         token_hash: &[u8],
-    ) -> Result<Option<MachineTokenRecord>, SessionError> {
+    ) -> Result<Option<ManagementCredentialRecord>, SessionError> {
         let mut tx = pool.begin().await.map_err(db)?;
         sqlx::query("SELECT set_config('app.token_hash', $1, true)")
             .bind(hex_encode(token_hash))
             .fetch_one(&mut *tx)
             .await
             .map_err(db)?;
-        let row: Option<(Uuid, Uuid, Vec<String>)> = sqlx::query_as(
-            "SELECT tenant_id, user_id, scopes
-             FROM identity.machine_tokens
-             WHERE token_hash = $1 AND revoked_at IS NULL",
+        let row: Option<(Uuid, Uuid, Uuid, Vec<String>)> = sqlx::query_as(
+            "SELECT token_id, tenant_id, user_id, scopes
+             FROM identity.credentials
+             WHERE token_hash = $1
+               AND kind = 'management'
+               AND revoked_at IS NULL
+               AND space_id IS NULL",
         )
         .bind(token_hash)
         .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
-        Ok(row.map(|(tenant_id, user_id, scopes)| MachineTokenRecord {
-            tenant_id,
-            user_id,
-            scopes,
-        }))
+        Ok(row.map(
+            |(token_id, tenant_id, user_id, scopes)| ManagementCredentialRecord {
+                token_id,
+                tenant_id,
+                user_id,
+                scopes,
+            },
+        ))
     }
 
-    async fn revoke_machine_token(
+    async fn list_management_credentials(
         &self,
         tx: &mut Tx,
         user_id: Uuid,
+    ) -> Result<Vec<ManagementCredentialMeta>, SessionError> {
+        let rows: Vec<(Uuid, Uuid, Vec<String>, bool)> = sqlx::query_as(
+            "SELECT token_id, user_id, scopes, revoked_at IS NOT NULL
+             FROM identity.credentials
+             WHERE kind = 'management' AND user_id = $1
+             ORDER BY created_at, token_id",
+        )
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(token_id, user_id, scopes, revoked)| ManagementCredentialMeta {
+                    token_id,
+                    user_id,
+                    scopes,
+                    revoked,
+                },
+            )
+            .collect())
+    }
+
+    async fn find_credential(
+        &self,
+        tx: &mut Tx,
+        token_id: Uuid,
+    ) -> Result<Option<CredentialRow>, SessionError> {
+        let row: Option<(Uuid, Uuid, Option<Uuid>, Option<Uuid>, String, bool)> = sqlx::query_as(
+            "SELECT token_id, tenant_id, user_id, space_id, kind, revoked_at IS NOT NULL
+             FROM identity.credentials
+             WHERE token_id = $1",
+        )
+        .bind(token_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(row.map(
+            |(token_id, tenant_id, user_id, space_id, kind, revoked)| CredentialRow {
+                token_id,
+                tenant_id,
+                user_id,
+                space_id,
+                kind,
+                revoked,
+            },
+        ))
+    }
+
+    async fn mark_credential_revoked(
+        &self,
+        tx: &mut Tx,
         token_id: Uuid,
     ) -> Result<bool, SessionError> {
         let result = sqlx::query(
-            "UPDATE identity.machine_tokens
+            "UPDATE identity.credentials
              SET revoked_at = clock_timestamp()
-             WHERE token_id = $1 AND user_id = $2 AND revoked_at IS NULL",
+             WHERE token_id = $1 AND revoked_at IS NULL",
         )
         .bind(token_id)
-        .bind(user_id)
         .execute(&mut **tx)
         .await
         .map_err(db)?;

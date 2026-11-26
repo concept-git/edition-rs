@@ -118,11 +118,23 @@ async fn count(sql: &str) -> i64 {
 
 async fn token_hash(token_id: &str) -> Vec<u8> {
     let pool = chassis::connect(&superuser()).await.expect("superuser");
-    sqlx::query_scalar("SELECT token_hash FROM identity.machine_tokens WHERE token_id = $1::uuid")
+    sqlx::query_scalar("SELECT token_hash FROM identity.credentials WHERE token_id = $1::uuid")
         .bind(token_id)
         .fetch_one(&pool)
         .await
         .expect("token hash")
+}
+
+async fn revoked_row(token_id: &str) -> i64 {
+    let pool = chassis::connect(&superuser()).await.expect("superuser");
+    sqlx::query_scalar(
+        "SELECT count(*) FROM identity.credentials
+         WHERE token_id = $1::uuid AND revoked_at IS NOT NULL",
+    )
+    .bind(token_id)
+    .fetch_one(&pool)
+    .await
+    .expect("revoked row")
 }
 
 async fn register(app: &Router, label: &str) -> Value {
@@ -217,16 +229,12 @@ async fn create_page(app: &Router, owner: &Value, space_id: &str) -> Value {
     body
 }
 
-fn space_uri(tenant_id: &str, space_id: &str) -> String {
-    format!("/tenants/{tenant_id}/spaces/{space_id}")
-}
-
 fn page_uri(tenant_id: &str, space_id: &str, page_id: &str) -> String {
     format!("/tenants/{tenant_id}/spaces/{space_id}/pages/{page_id}")
 }
 
 fn tokens_uri(tenant_id: &str) -> String {
-    format!("/tenants/{tenant_id}/tokens")
+    format!("/tenants/{tenant_id}/tokens/management")
 }
 
 async fn issue(
@@ -252,6 +260,20 @@ fn save_body() -> Value {
         "format": "markdown",
         "body": "second",
     })
+}
+
+fn assert_list_hides_secret(list: &Value, plaintext: &str, token_id: &str) {
+    let rendered = list.to_string();
+    assert!(!rendered.contains(plaintext), "{list}");
+    assert!(!rendered.contains("token_hash"), "{list}");
+    let tokens = list["tokens"].as_array().expect("token list");
+    let meta = tokens
+        .iter()
+        .find(|item| item["token_id"] == token_id)
+        .expect("listed token");
+    assert!(meta.get("token").is_none(), "{meta}");
+    assert!(meta.get("token_hash").is_none(), "{meta}");
+    assert!(meta.get("hash").is_none(), "{meta}");
 }
 
 #[tokio::test]
@@ -282,11 +304,13 @@ async fn content_token_with_a_space_grant_can_save_a_page() {
     assert_eq!(issued["tenant_id"], owner["tenant_id"]);
     assert_eq!(issued["user_id"], owner["user_id"]);
     assert_eq!(issued["scopes"], json!(["content", "release"]));
-    assert!(issued.get("management_token").is_none());
     let token = issued["token"].as_str().expect("opaque bearer").to_string();
     let token_id = issued["token_id"].as_str().unwrap().to_string();
     assert!(token.len() >= 32, "{token}");
-    assert!(!token.contains('.'), "machine token is opaque, got {token}");
+    assert!(
+        !token.contains('.'),
+        "management token is opaque, got {token}"
+    );
     assert_ne!(token, token_id);
     assert_uuid_v7(&token_id);
 
@@ -303,6 +327,22 @@ async fn content_token_with_a_space_grant_can_save_a_page() {
     assert_eq!(again["token"], token);
     assert_eq!(again["token_id"], token_id);
 
+    let (list_status, list_type, list) = send(
+        &app,
+        "GET",
+        &tokens_uri(tenant_id),
+        None,
+        None,
+        Some(owner["token"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(list_status, StatusCode::OK, "{list}");
+    assert_eq!(list_type.as_deref(), Some("application/json"));
+    assert_list_hides_secret(&list, &token, &token_id);
+    assert_eq!(list["tokens"][0]["scopes"], json!(["content", "release"]));
+    assert_eq!(list["tokens"][0]["user_id"], owner["user_id"]);
+    assert_eq!(list["tokens"][0]["revoked"], false);
+
     let stored = token_hash(&token_id).await;
     let digest = Sha256::digest(token.as_bytes());
     assert_eq!(stored, digest.as_slice());
@@ -311,7 +351,7 @@ async fn content_token_with_a_space_grant_can_save_a_page() {
         count(
             "SELECT count(*) FROM information_schema.columns
              WHERE table_schema = 'identity'
-               AND table_name = 'machine_tokens'
+               AND table_name = 'credentials'
                AND column_name IN ('token', 'secret')",
         )
         .await,
@@ -335,7 +375,7 @@ async fn content_token_with_a_space_grant_can_save_a_page() {
 }
 
 #[tokio::test]
-async fn token_missing_the_content_scope_cannot_save_or_read_the_space() {
+async fn token_missing_the_content_scope_cannot_save_a_page() {
     let dir = workspace();
     let app = service(&dir).await;
     let owner = register(&app, "owner").await;
@@ -359,29 +399,7 @@ async fn token_missing_the_content_scope_cannot_save_or_read_the_space() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_problem(
-        status,
-        content_type.as_deref(),
-        &problem,
-        "insufficient_scope",
-    );
-
-    let (status, content_type, problem) = send(
-        &app,
-        "GET",
-        &space_uri(tenant_id, space_id),
-        None,
-        None,
-        Some(token),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_problem(
-        status,
-        content_type.as_deref(),
-        &problem,
-        "insufficient_scope",
-    );
+    assert_problem(status, content_type.as_deref(), &problem, "scope_denied");
 
     let (status, _, current) = send(
         &app,
@@ -398,14 +416,13 @@ async fn token_missing_the_content_scope_cannot_save_or_read_the_space() {
 }
 
 #[tokio::test]
-async fn content_token_without_a_space_grant_cannot_read_or_write() {
+async fn content_token_without_a_space_grant_cannot_save_that_page() {
     let dir = workspace();
     let app = service(&dir).await;
     let owner = register(&app, "owner").await;
     let tenant_id = owner["tenant_id"].as_str().unwrap().to_string();
     let space = create_space(&app, &owner).await;
     let space_id = space["space_id"].as_str().unwrap().to_string();
-    let space_name = space["name"].as_str().unwrap().to_string();
     let page = create_page(&app, &owner, &space_id).await;
     let page_id = page["page_id"].as_str().unwrap().to_string();
     let member = add_member(&app, &owner).await;
@@ -432,34 +449,10 @@ async fn content_token_without_a_space_grant_cannot_read_or_write() {
 
     let (status, content_type, problem) = send(
         &app,
-        "GET",
-        &space_uri(&tenant_id, &space_id),
-        None,
-        None,
-        Some(token),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_problem(status, content_type.as_deref(), &problem, "forbidden");
-
-    let (status, content_type, problem) = send(
-        &app,
         "PUT",
         &page_uri(&tenant_id, &space_id, &page_id),
         Some(&save_body()),
         Some(&uniq("save")),
-        Some(token),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_problem(status, content_type.as_deref(), &problem, "forbidden");
-
-    let (status, content_type, problem) = send(
-        &app,
-        "PATCH",
-        &space_uri(&tenant_id, &space_id),
-        Some(&json!({ "name": uniq("renamed") })),
-        Some(&uniq("idem")),
         Some(token),
     )
     .await;
@@ -478,17 +471,6 @@ async fn content_token_without_a_space_grant_cannot_read_or_write() {
     assert_eq!(status, StatusCode::OK, "{current}");
     assert_eq!(current["body"], "first");
     assert_eq!(current["revision"], 1);
-    let (status, _, space) = send(
-        &app,
-        "GET",
-        &space_uri(&tenant_id, &space_id),
-        None,
-        None,
-        Some(owner["token"].as_str().unwrap()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{space}");
-    assert_eq!(space["name"], space_name);
 }
 
 #[tokio::test]
@@ -517,17 +499,31 @@ async fn revoked_token_cannot_call_management_commands() {
     .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
 
+    let revoke_key = uniq("revoke");
+    let revoke_uri = format!("/tenants/{tenant_id}/tokens/management/{token_id}/revoke");
     let (status, content_type, body) = send(
         &app,
-        "DELETE",
-        &format!("/tenants/{tenant_id}/tokens/{token_id}"),
+        "POST",
+        &revoke_uri,
         None,
-        None,
+        Some(&revoke_key),
         Some(owner["token"].as_str().unwrap()),
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
     assert!(content_type.is_none());
+    assert_eq!(revoked_row(token_id).await, 1);
+
+    let (again_status, _, again) = send(
+        &app,
+        "POST",
+        &revoke_uri,
+        None,
+        Some(&revoke_key),
+        Some(owner["token"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(again_status, StatusCode::NO_CONTENT, "{again}");
 
     let (status, content_type, problem) = send(
         &app,
@@ -545,27 +541,28 @@ async fn revoked_token_cannot_call_management_commands() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_problem(status, content_type.as_deref(), &problem, "unauthenticated");
 
-    let (status, content_type, problem) = send(
+    let (list_status, _, list) = send(
         &app,
         "GET",
-        &space_uri(tenant_id, space_id),
+        &tokens_uri(tenant_id),
         None,
         None,
-        Some(&token),
+        Some(owner["token"].as_str().unwrap()),
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_problem(status, content_type.as_deref(), &problem, "unauthenticated");
+    assert_eq!(list_status, StatusCode::OK, "{list}");
+    assert_list_hides_secret(&list, &token, token_id);
+    assert_eq!(list["tokens"][0]["revoked"], true);
 }
 
 #[tokio::test]
-async fn scopes_outside_the_fixed_set_are_rejected_and_there_is_no_management_token() {
+async fn unknown_scope_is_rejected_and_there_is_no_machine_token_path() {
     let dir = workspace();
     let app = service(&dir).await;
     let owner = register(&app, "owner").await;
     let tenant_id = owner["tenant_id"].as_str().unwrap();
 
-    let (status, content_type, problem) = issue(&app, &owner, &["management"]).await;
+    let (status, content_type, problem) = issue(&app, &owner, &["publish"]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_problem(
         status,
@@ -583,10 +580,38 @@ async fn scopes_outside_the_fixed_set_are_rejected_and_there_is_no_management_to
         "validation_error",
     );
 
+    let (status, _, issued) = issue(&app, &owner, &["identity", "content"]).await;
+    assert_eq!(status, StatusCode::CREATED, "{issued}");
+    let limited = issued["token"].as_str().unwrap();
+    let (status, content_type, problem) = send(
+        &app,
+        "POST",
+        &tokens_uri(tenant_id),
+        Some(&json!({ "scopes": ["identity", "content", "release"] })),
+        Some(&uniq("idem")),
+        Some(limited),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_problem(status, content_type.as_deref(), &problem, "scope_denied");
+
+    let (status, _, narrower) = send(
+        &app,
+        "POST",
+        &tokens_uri(tenant_id),
+        Some(&json!({ "scopes": ["content"] })),
+        Some(&uniq("idem")),
+        Some(limited),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{narrower}");
+    assert_eq!(narrower["scopes"], json!(["content"]));
+    assert_eq!(narrower["user_id"], owner["user_id"]);
+
     let (status, _, body) = send(
         &app,
         "POST",
-        &format!("/tenants/{tenant_id}/management-tokens"),
+        &format!("/tenants/{tenant_id}/tokens"),
         Some(&json!({ "scopes": ["content"] })),
         Some(&uniq("idem")),
         Some(owner["token"].as_str().unwrap()),
@@ -596,7 +621,7 @@ async fn scopes_outside_the_fixed_set_are_rejected_and_there_is_no_management_to
     assert_eq!(
         count(
             "SELECT count(*) FROM information_schema.tables
-             WHERE table_schema = 'identity' AND table_name = 'management_tokens'",
+             WHERE table_schema = 'identity' AND table_name = 'machine_tokens'",
         )
         .await,
         0

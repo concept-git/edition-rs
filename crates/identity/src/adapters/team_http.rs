@@ -588,7 +588,7 @@ fn invite_failure(err: InviteError) -> Response {
         ),
         InviteError::InsufficientScope => (
             StatusCode::FORBIDDEN,
-            "insufficient_scope",
+            "scope_denied",
             "this token cannot call identity commands",
         ),
         InviteError::IdempotencyMismatch => (
