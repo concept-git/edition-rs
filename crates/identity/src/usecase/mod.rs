@@ -419,7 +419,7 @@ pub async fn confirm_member(
 ) -> Result<ConfirmedMember, SessionError> {
     let email = Email::parse(email).map_err(|_| SessionError::InvalidCredentials)?;
     let password = Password::parse(password).map_err(|_| SessionError::InvalidCredentials)?;
-    let (mut tx, user) = open_accepted(pool, store, tenant_id, &email, &password).await?;
+    let (tx, user) = open_accepted(pool, store, tenant_id, &email, &password).await?;
     tx.commit().await.map_err(db)?;
     Ok(ConfirmedMember {
         user_id: user.user_id,
