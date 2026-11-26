@@ -1,0 +1,395 @@
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::domain::{Email, Password, Role, TenantName};
+
+pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
+
+#[derive(Debug)]
+pub enum SessionError {
+    InvalidCredentials,
+    Unauthenticated,
+    IdempotencyMismatch,
+    Password,
+    Database(String),
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCredentials => f.write_str("invalid credentials"),
+            Self::Unauthenticated => f.write_str("unauthenticated"),
+            Self::IdempotencyMismatch => f.write_str("idempotency fingerprint mismatch"),
+            Self::Password => f.write_str("password hash error"),
+            Self::Database(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+pub struct RegisterCommand {
+    pub idempotency_key: String,
+    pub tenant_name: TenantName,
+    pub email: Email,
+    pub password: Password,
+}
+
+pub struct LoginCommand {
+    pub tenant_id: Uuid,
+    pub email: Email,
+    pub password: Password,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct IssuedSession {
+    pub token: String,
+    pub tenant_id: Uuid,
+    pub user_id: Uuid,
+    pub email: String,
+}
+
+pub struct Profile {
+    pub user_id: Uuid,
+    pub tenant_id: Uuid,
+    pub email: String,
+    pub role: Role,
+}
+
+pub struct NewUser<'a> {
+    pub user_id: Uuid,
+    pub tenant_id: Uuid,
+    pub email: &'a str,
+    pub password_hash: &'a str,
+    pub role: Role,
+}
+
+pub struct NewSession {
+    pub session_id: Uuid,
+    pub tenant_id: Uuid,
+    pub user_id: Uuid,
+    pub token_hash: Vec<u8>,
+}
+
+pub struct Credentials {
+    pub user_id: Uuid,
+    pub email: String,
+    pub password_hash: String,
+}
+
+pub struct Account {
+    pub user_id: Uuid,
+    pub email: String,
+    pub role: Role,
+}
+
+pub struct SessionRecord {
+    pub session_id: Uuid,
+    pub tenant_id: Uuid,
+    pub user_id: Uuid,
+}
+
+pub trait IdentityStore {
+    async fn lock_registration(&self, tx: &mut Tx, key: &str) -> Result<(), SessionError>;
+
+    async fn find_claim(
+        &self,
+        pool: &chassis::PgPool,
+        key: &str,
+    ) -> Result<Option<Uuid>, SessionError>;
+
+    async fn find_claim_in(&self, tx: &mut Tx, key: &str) -> Result<Option<Uuid>, SessionError>;
+
+    async fn insert_claim(
+        &self,
+        tx: &mut Tx,
+        key: &str,
+        tenant_id: Uuid,
+    ) -> Result<(), SessionError>;
+
+    async fn insert_tenant(
+        &self,
+        tx: &mut Tx,
+        tenant_id: Uuid,
+        name: &str,
+    ) -> Result<(), SessionError>;
+
+    async fn insert_user(&self, tx: &mut Tx, user: NewUser<'_>) -> Result<(), SessionError>;
+
+    async fn find_user_by_email(
+        &self,
+        tx: &mut Tx,
+        email: &str,
+    ) -> Result<Option<Credentials>, SessionError>;
+
+    async fn find_account(
+        &self,
+        tx: &mut Tx,
+        user_id: Uuid,
+    ) -> Result<Option<Account>, SessionError>;
+
+    async fn insert_session(&self, tx: &mut Tx, session: &NewSession) -> Result<(), SessionError>;
+
+    async fn revoke_session(&self, tx: &mut Tx, session_id: Uuid) -> Result<bool, SessionError>;
+
+    async fn find_session(
+        &self,
+        pool: &chassis::PgPool,
+        token_hash: &[u8],
+    ) -> Result<Option<SessionRecord>, SessionError>;
+}
+
+pub async fn register(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    cmd: RegisterCommand,
+) -> Result<IssuedSession, SessionError> {
+    let fingerprint = fingerprint(&cmd);
+    if let Some(tenant_id) = store.find_claim(pool, &cmd.idempotency_key).await? {
+        return replay(pool, &cmd.idempotency_key, &fingerprint, tenant_id).await;
+    }
+
+    let password_hash =
+        chassis::hash_password(cmd.password.as_str()).map_err(|_| SessionError::Password)?;
+    let tenant_id = Uuid::now_v7();
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    // Wait out a registration that started before this password hash finished.
+    store
+        .lock_registration(&mut tx, &cmd.idempotency_key)
+        .await?;
+    if let Some(existing) = store.find_claim_in(&mut tx, &cmd.idempotency_key).await? {
+        tx.rollback().await.map_err(db)?;
+        return replay(pool, &cmd.idempotency_key, &fingerprint, existing).await;
+    }
+
+    if let Some(issued) = stored_result(&mut tx, &cmd.idempotency_key, &fingerprint).await? {
+        tx.commit().await.map_err(db)?;
+        return Ok(issued);
+    }
+
+    let user_id = Uuid::now_v7();
+    store
+        .insert_tenant(&mut tx, tenant_id, cmd.tenant_name.as_str())
+        .await?;
+    store
+        .insert_user(
+            &mut tx,
+            NewUser {
+                user_id,
+                tenant_id,
+                email: cmd.email.as_str(),
+                password_hash: &password_hash,
+                role: Role::Owner,
+            },
+        )
+        .await?;
+    let token = insert_session(store, &mut tx, tenant_id, user_id).await?;
+    store
+        .insert_claim(&mut tx, &cmd.idempotency_key, tenant_id)
+        .await?;
+    let issued = IssuedSession {
+        token,
+        tenant_id,
+        user_id,
+        email: cmd.email.as_str().to_string(),
+    };
+    let body = serde_json::to_vec(&issued).map_err(db)?;
+    chassis::store_idempotency(&mut tx, &cmd.idempotency_key, &fingerprint, &body)
+        .await
+        .map_err(idem)?;
+    tx.commit().await.map_err(db)?;
+    Ok(issued)
+}
+
+pub async fn login(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    cmd: LoginCommand,
+) -> Result<IssuedSession, SessionError> {
+    let mut tx = chassis::begin(pool, cmd.tenant_id).await.map_err(db)?;
+    let user = store
+        .find_user_by_email(&mut tx, cmd.email.as_str())
+        .await?;
+    tx.commit().await.map_err(db)?;
+    let Some(user) = user else {
+        return Err(SessionError::InvalidCredentials);
+    };
+    let accepted = chassis::verify_password(cmd.password.as_str(), &user.password_hash)
+        .map_err(|_| SessionError::Password)?;
+    if !accepted {
+        return Err(SessionError::InvalidCredentials);
+    }
+
+    let mut tx = chassis::begin(pool, cmd.tenant_id).await.map_err(db)?;
+    let token = insert_session(store, &mut tx, cmd.tenant_id, user.user_id).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(IssuedSession {
+        token,
+        tenant_id: cmd.tenant_id,
+        user_id: user.user_id,
+        email: user.email,
+    })
+}
+
+pub async fn logout(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    token: &str,
+) -> Result<(), SessionError> {
+    let Some(session) = live_session(pool, store, token).await? else {
+        return Err(SessionError::Unauthenticated);
+    };
+    let mut tx = chassis::begin(pool, session.tenant_id).await.map_err(db)?;
+    let revoked = store.revoke_session(&mut tx, session.session_id).await?;
+    if !revoked {
+        return Err(SessionError::Unauthenticated);
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(())
+}
+
+pub async fn refresh(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    token: &str,
+) -> Result<IssuedSession, SessionError> {
+    let Some(session) = live_session(pool, store, token).await? else {
+        return Err(SessionError::Unauthenticated);
+    };
+    let mut tx = chassis::begin(pool, session.tenant_id).await.map_err(db)?;
+    let revoked = store.revoke_session(&mut tx, session.session_id).await?;
+    if !revoked {
+        return Err(SessionError::Unauthenticated);
+    }
+    let Some(account) = store.find_account(&mut tx, session.user_id).await? else {
+        return Err(SessionError::Unauthenticated);
+    };
+    let token = insert_session(store, &mut tx, session.tenant_id, account.user_id).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(IssuedSession {
+        token,
+        tenant_id: session.tenant_id,
+        user_id: account.user_id,
+        email: account.email,
+    })
+}
+
+pub async fn me(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    token: &str,
+) -> Result<Profile, SessionError> {
+    let Some(session) = live_session(pool, store, token).await? else {
+        return Err(SessionError::Unauthenticated);
+    };
+    let mut tx = chassis::begin(pool, session.tenant_id).await.map_err(db)?;
+    let Some(account) = store.find_account(&mut tx, session.user_id).await? else {
+        return Err(SessionError::Unauthenticated);
+    };
+    tx.commit().await.map_err(db)?;
+    Ok(Profile {
+        user_id: account.user_id,
+        tenant_id: session.tenant_id,
+        email: account.email,
+        role: account.role,
+    })
+}
+
+async fn replay(
+    pool: &chassis::PgPool,
+    key: &str,
+    fingerprint: &[u8],
+    tenant_id: Uuid,
+) -> Result<IssuedSession, SessionError> {
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    let Some(issued) = stored_result(&mut tx, key, fingerprint).await? else {
+        return Err(SessionError::Database(
+            "registration claim has no stored result".into(),
+        ));
+    };
+    tx.commit().await.map_err(db)?;
+    Ok(issued)
+}
+
+async fn stored_result(
+    tx: &mut Tx,
+    key: &str,
+    fingerprint: &[u8],
+) -> Result<Option<IssuedSession>, SessionError> {
+    match chassis::lookup_idempotency(tx, key, fingerprint)
+        .await
+        .map_err(idem)?
+    {
+        chassis::Idempotency::New => Ok(None),
+        chassis::Idempotency::Replay(body) => {
+            let issued = serde_json::from_slice(&body).map_err(db)?;
+            Ok(Some(issued))
+        }
+    }
+}
+
+async fn live_session(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    token: &str,
+) -> Result<Option<SessionRecord>, SessionError> {
+    let hash = sha256(token.as_bytes());
+    store.find_session(pool, &hash).await
+}
+
+async fn insert_session(
+    store: &impl IdentityStore,
+    tx: &mut Tx,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Result<String, SessionError> {
+    let token = new_token();
+    store
+        .insert_session(
+            tx,
+            &NewSession {
+                session_id: Uuid::now_v7(),
+                tenant_id,
+                user_id,
+                token_hash: sha256(token.as_bytes()).to_vec(),
+            },
+        )
+        .await?;
+    Ok(token)
+}
+
+fn fingerprint(cmd: &RegisterCommand) -> [u8; 32] {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "email": cmd.email.as_str(),
+        "password": cmd.password.as_str(),
+        "tenant_name": cmd.tenant_name.as_str(),
+    }))
+    .expect("fingerprint json");
+    sha256(&body)
+}
+
+fn new_token() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).expect("os rng");
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn db(err: impl ToString) -> SessionError {
+    SessionError::Database(err.to_string())
+}
+
+fn idem(err: chassis::IdempotencyError) -> SessionError {
+    match err {
+        chassis::IdempotencyError::FingerprintMismatch => SessionError::IdempotencyMismatch,
+        chassis::IdempotencyError::Database(err) => db(err),
+    }
+}

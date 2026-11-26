@@ -6,6 +6,7 @@ async fn main() {
 
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
     let pool = chassis::connect(&database_url).await.expect("postgres");
+    app::boot(&pool).await.expect("migrate");
     let _modules = compose();
     let app = app::router(pool);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")

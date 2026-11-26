@@ -1,9 +1,8 @@
-//! Tenant, user, password, session, and machine credential.
+//! Tenant, user, password, and session.
 
-pub struct Identity;
+mod adapters;
+mod api;
+mod domain;
+mod usecase;
 
-impl Identity {
-    pub fn boot() -> Self {
-        Self
-    }
-}
+pub use api::*;

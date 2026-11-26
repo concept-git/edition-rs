@@ -1,0 +1,376 @@
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::{Deserialize, Serialize};
+use utoipa::{OpenApi, ToSchema};
+use uuid::Uuid;
+
+use super::PgStore;
+use crate::domain::{Email, Password, TenantName};
+use crate::usecase::{IssuedSession, LoginCommand, RegisterCommand, SessionError};
+
+const STORE: PgStore = PgStore;
+
+pub fn routes() -> Router<chassis::PgPool> {
+    Router::new()
+        .route("/auth/register", post(register))
+        .route("/auth/login", post(login))
+        .route("/auth/logout", post(logout))
+        .route("/auth/refresh", post(refresh))
+        .route("/me", get(me))
+}
+
+pub fn openapi_json() -> String {
+    let mut spec = ApiDoc::openapi();
+    spec.info.license = None;
+    let mut json = spec.to_pretty_json().expect("openapi json");
+    if !json.ends_with('\n') {
+        json.push('\n');
+    }
+    json
+}
+
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "Identity",
+        version = "0.1.0",
+        description = "Register a tenant owner and use a bearer session."
+    ),
+    paths(register, login, logout, refresh, me),
+    components(schemas(RegisterBody, LoginBody, SessionBody, MeBody, Problem)),
+    tags((name = "auth", description = "Registration and session"))
+)]
+struct ApiDoc;
+
+#[derive(Deserialize, ToSchema)]
+struct RegisterBody {
+    tenant_name: String,
+    #[schema(format = Email)]
+    email: String,
+    #[schema(format = Password)]
+    password: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+struct LoginBody {
+    #[schema(format = Uuid)]
+    tenant_id: String,
+    #[schema(format = Email)]
+    email: String,
+    #[schema(format = Password)]
+    password: String,
+}
+
+#[derive(Serialize, ToSchema)]
+struct SessionBody {
+    token: String,
+    token_type: &'static str,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    email: String,
+}
+
+#[derive(Serialize, ToSchema)]
+struct MeBody {
+    user_id: Uuid,
+    tenant_id: Uuid,
+    email: String,
+    role: &'static str,
+}
+
+#[derive(Serialize, ToSchema)]
+struct Problem {
+    #[serde(rename = "type")]
+    r#type: &'static str,
+    title: &'static str,
+    status: u16,
+    detail: &'static str,
+    code: &'static str,
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/register",
+    tag = "auth",
+    params(
+        ("Idempotency-Key" = String, Header, description = "Same key and same body returns the first registration")
+    ),
+    request_body = RegisterBody,
+    responses(
+        (status = 201, description = "Owner session", body = SessionBody),
+        (status = 400, description = "Rejected input", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Key already used for a different body", body = Problem, content_type = "application/problem+json")
+    )
+)]
+async fn register(
+    State(pool): State<chassis::PgPool>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let key = match idempotency_key(&headers) {
+        Ok(key) => key,
+        Err(err) => return reject(err),
+    };
+    let parsed: RegisterBody = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                "request body is invalid",
+            );
+        }
+    };
+    let cmd = match register_command(key, parsed) {
+        Ok(cmd) => cmd,
+        Err(err) => return reject(err),
+    };
+    match crate::usecase::register(&pool, &STORE, cmd).await {
+        Ok(issued) => (StatusCode::CREATED, Json(session_body(issued))).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/login",
+    tag = "auth",
+    request_body = LoginBody,
+    responses(
+        (status = 200, description = "Owner session", body = SessionBody),
+        (status = 400, description = "Rejected input", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Wrong email or password", body = Problem, content_type = "application/problem+json")
+    )
+)]
+async fn login(State(pool): State<chassis::PgPool>, body: Bytes) -> Response {
+    let parsed: LoginBody = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                "request body is invalid",
+            );
+        }
+    };
+    let cmd = match login_command(parsed) {
+        Ok(cmd) => cmd,
+        Err(err) => return reject(err),
+    };
+    match crate::usecase::login(&pool, &STORE, cmd).await {
+        Ok(issued) => Json(session_body(issued)).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/logout",
+    tag = "auth",
+    params(("Authorization" = String, Header, description = "Bearer session token")),
+    responses(
+        (status = 204, description = "Session revoked"),
+        (status = 401, description = "Missing or revoked bearer token", body = Problem, content_type = "application/problem+json")
+    )
+)]
+async fn logout(State(pool): State<chassis::PgPool>, headers: HeaderMap) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return failure(SessionError::Unauthenticated);
+    };
+    match crate::usecase::logout(&pool, &STORE, &token).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/auth/refresh",
+    tag = "auth",
+    params(("Authorization" = String, Header, description = "Bearer session token")),
+    responses(
+        (status = 200, description = "New session; the presented token no longer works", body = SessionBody),
+        (status = 401, description = "Missing or revoked bearer token", body = Problem, content_type = "application/problem+json")
+    )
+)]
+async fn refresh(State(pool): State<chassis::PgPool>, headers: HeaderMap) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return failure(SessionError::Unauthenticated);
+    };
+    match crate::usecase::refresh(&pool, &STORE, &token).await {
+        Ok(issued) => Json(session_body(issued)).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/me",
+    tag = "auth",
+    params(("Authorization" = String, Header, description = "Bearer session token")),
+    responses(
+        (status = 200, description = "Signed-in user", body = MeBody),
+        (status = 401, description = "Missing or revoked bearer token", body = Problem, content_type = "application/problem+json")
+    )
+)]
+async fn me(State(pool): State<chassis::PgPool>, headers: HeaderMap) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return failure(SessionError::Unauthenticated);
+    };
+    match crate::usecase::me(&pool, &STORE, &token).await {
+        Ok(profile) => Json(MeBody {
+            user_id: profile.user_id,
+            tenant_id: profile.tenant_id,
+            email: profile.email,
+            role: profile.role.as_str(),
+        })
+        .into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+fn register_command(key: String, body: RegisterBody) -> Result<RegisterCommand, Rejected> {
+    Ok(RegisterCommand {
+        idempotency_key: key,
+        tenant_name: TenantName::parse(&body.tenant_name).map_err(invalid)?,
+        email: Email::parse(&body.email).map_err(invalid)?,
+        password: Password::parse(&body.password).map_err(invalid)?,
+    })
+}
+
+fn login_command(body: LoginBody) -> Result<LoginCommand, Rejected> {
+    let tenant_id = Uuid::parse_str(body.tenant_id.trim()).map_err(|_| Rejected {
+        status: StatusCode::BAD_REQUEST,
+        code: "validation_error",
+        detail: "tenant id must be a uuid",
+    })?;
+    Ok(LoginCommand {
+        tenant_id,
+        email: Email::parse(&body.email).map_err(invalid)?,
+        password: Password::parse(&body.password).map_err(invalid)?,
+    })
+}
+
+struct Rejected {
+    status: StatusCode,
+    code: &'static str,
+    detail: &'static str,
+}
+
+fn reject(err: Rejected) -> Response {
+    problem(err.status, err.code, err.detail)
+}
+
+fn invalid(detail: &'static str) -> Rejected {
+    Rejected {
+        status: StatusCode::BAD_REQUEST,
+        code: "validation_error",
+        detail,
+    }
+}
+
+fn idempotency_key(headers: &HeaderMap) -> Result<String, Rejected> {
+    let Some(value) = headers.get("idempotency-key") else {
+        return Err(Rejected {
+            status: StatusCode::BAD_REQUEST,
+            code: "idempotency_key_required",
+            detail: "idempotency key is required",
+        });
+    };
+    let Ok(key) = value.to_str() else {
+        return Err(invalid("idempotency key is invalid"));
+    };
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(Rejected {
+            status: StatusCode::BAD_REQUEST,
+            code: "idempotency_key_required",
+            detail: "idempotency key is required",
+        });
+    }
+    if key.len() > 200 || key.chars().any(|c| c.is_control()) {
+        return Err(invalid("idempotency key is invalid"));
+    }
+    Ok(key.to_string())
+}
+
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+fn session_body(issued: IssuedSession) -> SessionBody {
+    SessionBody {
+        token: issued.token,
+        token_type: "Bearer",
+        tenant_id: issued.tenant_id,
+        user_id: issued.user_id,
+        email: issued.email,
+    }
+}
+
+fn failure(err: SessionError) -> Response {
+    match err {
+        SessionError::InvalidCredentials => problem(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "email or password is wrong",
+        ),
+        SessionError::Unauthenticated => problem(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "bearer token is missing or no longer valid",
+        ),
+        SessionError::IdempotencyMismatch => problem(
+            StatusCode::CONFLICT,
+            "idempotency_fingerprint_mismatch",
+            "idempotency key was already used with a different request",
+        ),
+        SessionError::Password => {
+            tracing::warn!("password hash failed");
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "password_hash_error",
+                "password could not be hashed",
+            )
+        }
+        SessionError::Database(message) => {
+            tracing::warn!(error = %message, "identity request failed");
+            problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "database_error",
+                "the database could not complete the request",
+            )
+        }
+    }
+}
+
+fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
+    let body = Problem {
+        r#type: "about:blank",
+        title: status.canonical_reason().unwrap_or("Error"),
+        status: status.as_u16(),
+        detail,
+        code,
+    };
+    let mut response = (status, Json(body)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/problem+json"),
+    );
+    response
+}

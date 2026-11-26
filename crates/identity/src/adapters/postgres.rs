@@ -1,0 +1,247 @@
+use uuid::Uuid;
+
+use crate::domain::Role;
+use crate::usecase::{
+    Account, Credentials, IdentityStore, NewSession, NewUser, SessionError, SessionRecord, Tx,
+};
+
+#[derive(Clone, Copy)]
+pub struct PgStore;
+
+pub async fn migrate(pool: &sqlx::PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(sqlx::migrate::MigrateError::from)?;
+    // Close instead of returning this connection: search_path is session state.
+    conn.close_on_drop();
+    let applied = apply(&mut conn).await;
+    let closed = conn
+        .close()
+        .await
+        .map_err(sqlx::migrate::MigrateError::from);
+    applied.and(closed)
+}
+
+async fn apply(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::migrate::MigrateError> {
+    // CREATE SCHEMA is not race-free under IF NOT EXISTS. Hold a session lock
+    // across the schema and the identity migration table.
+    sqlx::query("SELECT pg_advisory_lock(hashtextextended('identity.migrate', 2))")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(sqlx::migrate::MigrateError::from)?;
+    sqlx::query("CREATE SCHEMA IF NOT EXISTS identity")
+        .execute(&mut *conn)
+        .await
+        .map_err(sqlx::migrate::MigrateError::from)?;
+    sqlx::query("SET search_path TO identity, public")
+        .execute(&mut *conn)
+        .await
+        .map_err(sqlx::migrate::MigrateError::from)?;
+    sqlx::migrate!("./migrations").run_direct(&mut *conn).await
+}
+
+impl IdentityStore for PgStore {
+    async fn lock_registration(&self, tx: &mut Tx, key: &str) -> Result<(), SessionError> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 2))")
+            .bind(format!("register\n{key}"))
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn find_claim(
+        &self,
+        pool: &chassis::PgPool,
+        key: &str,
+    ) -> Result<Option<Uuid>, SessionError> {
+        let mut tx = pool.begin().await.map_err(db)?;
+        let found = read_claim(&mut tx, key).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(found)
+    }
+
+    async fn find_claim_in(&self, tx: &mut Tx, key: &str) -> Result<Option<Uuid>, SessionError> {
+        read_claim(tx, key).await
+    }
+
+    async fn insert_claim(
+        &self,
+        tx: &mut Tx,
+        key: &str,
+        tenant_id: Uuid,
+    ) -> Result<(), SessionError> {
+        sqlx::query(
+            "INSERT INTO identity.registration_claims (idempotency_key, tenant_id)
+             VALUES ($1, $2)",
+        )
+        .bind(key)
+        .bind(tenant_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn insert_tenant(
+        &self,
+        tx: &mut Tx,
+        tenant_id: Uuid,
+        name: &str,
+    ) -> Result<(), SessionError> {
+        sqlx::query("INSERT INTO identity.tenants (tenant_id, name) VALUES ($1, $2)")
+            .bind(tenant_id)
+            .bind(name)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn insert_user(&self, tx: &mut Tx, user: NewUser<'_>) -> Result<(), SessionError> {
+        sqlx::query(
+            "INSERT INTO identity.users (user_id, tenant_id, email, password_hash, role)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(user.user_id)
+        .bind(user.tenant_id)
+        .bind(user.email)
+        .bind(user.password_hash)
+        .bind(user.role.as_str())
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn find_user_by_email(
+        &self,
+        tx: &mut Tx,
+        email: &str,
+    ) -> Result<Option<Credentials>, SessionError> {
+        let row: Option<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT user_id, email, password_hash
+             FROM identity.users
+             WHERE email = $1",
+        )
+        .bind(email)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(row.map(|(user_id, email, password_hash)| Credentials {
+            user_id,
+            email,
+            password_hash,
+        }))
+    }
+
+    async fn find_account(
+        &self,
+        tx: &mut Tx,
+        user_id: Uuid,
+    ) -> Result<Option<Account>, SessionError> {
+        let row: Option<(Uuid, String, String)> =
+            sqlx::query_as("SELECT user_id, email, role FROM identity.users WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(db)?;
+        let Some((user_id, email, role)) = row else {
+            return Ok(None);
+        };
+        let role =
+            Role::parse(&role).ok_or_else(|| SessionError::Database("unknown role".into()))?;
+        Ok(Some(Account {
+            user_id,
+            email,
+            role,
+        }))
+    }
+
+    async fn insert_session(&self, tx: &mut Tx, session: &NewSession) -> Result<(), SessionError> {
+        sqlx::query(
+            "INSERT INTO identity.sessions (session_id, tenant_id, user_id, token_hash)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(session.session_id)
+        .bind(session.tenant_id)
+        .bind(session.user_id)
+        .bind(&session.token_hash)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn revoke_session(&self, tx: &mut Tx, session_id: Uuid) -> Result<bool, SessionError> {
+        let result = sqlx::query(
+            "UPDATE identity.sessions
+             SET revoked_at = clock_timestamp()
+             WHERE session_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(session_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn find_session(
+        &self,
+        pool: &chassis::PgPool,
+        token_hash: &[u8],
+    ) -> Result<Option<SessionRecord>, SessionError> {
+        let mut tx = pool.begin().await.map_err(db)?;
+        sqlx::query("SELECT set_config('app.token_hash', $1, true)")
+            .bind(hex_encode(token_hash))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        let row: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+            "SELECT session_id, tenant_id, user_id
+             FROM identity.sessions
+             WHERE token_hash = $1 AND revoked_at IS NULL",
+        )
+        .bind(token_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row.map(|(session_id, tenant_id, user_id)| SessionRecord {
+            session_id,
+            tenant_id,
+            user_id,
+        }))
+    }
+}
+
+async fn read_claim(tx: &mut Tx, key: &str) -> Result<Option<Uuid>, SessionError> {
+    sqlx::query("SELECT set_config('app.idempotency_key', $1, true)")
+        .bind(key)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
+    let row: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT tenant_id FROM identity.registration_claims WHERE idempotency_key = $1",
+    )
+    .bind(key)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(row.map(|(tenant_id,)| tenant_id))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn db(err: sqlx::Error) -> SessionError {
+    SessionError::Database(err.to_string())
+}

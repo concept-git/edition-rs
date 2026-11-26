@@ -1,0 +1,40 @@
+use axum::Router;
+
+pub struct Identity;
+
+impl Identity {
+    pub fn boot() -> Self {
+        Self
+    }
+}
+
+pub fn routes() -> Router<chassis::PgPool> {
+    crate::adapters::routes()
+}
+
+pub fn openapi_json() -> String {
+    crate::adapters::openapi_json()
+}
+
+/// Apply identity tables. The sqlx table lives in the identity schema so it
+/// does not collide with chassis migrations in `public._sqlx_migrations`.
+pub async fn migrate(pool: &chassis::PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    crate::adapters::migrate(pool).await
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn openapi_is_checked_in() {
+        let generated = super::openapi_json();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.json");
+        if std::env::var_os("UPDATE_OPENAPI").is_some() {
+            std::fs::write(path, &generated).expect("write openapi");
+        }
+        let checked = std::fs::read_to_string(path).unwrap_or_default();
+        assert_eq!(
+            checked, generated,
+            "run UPDATE_OPENAPI=1 cargo test -p identity openapi_is_checked_in"
+        );
+    }
+}

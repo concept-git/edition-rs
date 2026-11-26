@@ -10,8 +10,34 @@ struct HealthBody {
     status: &'static str,
 }
 
+#[derive(Debug)]
+pub struct BootError {
+    message: String,
+}
+
+impl std::fmt::Display for BootError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BootError {}
+
+pub async fn boot(pool: &chassis::PgPool) -> Result<(), BootError> {
+    chassis::migrate(pool).await.map_err(|err| BootError {
+        message: err.to_string(),
+    })?;
+    identity::migrate(pool).await.map_err(|err| BootError {
+        message: err.to_string(),
+    })?;
+    Ok(())
+}
+
 pub fn router(pool: chassis::PgPool) -> Router {
-    Router::new().route("/health", get(health)).with_state(pool)
+    Router::new()
+        .route("/health", get(health))
+        .merge(identity::routes())
+        .with_state(pool)
 }
 
 async fn health(State(pool): State<chassis::PgPool>) -> Response {
