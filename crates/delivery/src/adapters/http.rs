@@ -27,10 +27,12 @@ pub fn routes() -> Router<chassis::PgPool> {
         .route("/auth/session", post(open_session))
         .route("/api/content/site", get(read_site))
         .route("/api/content/pages/{*path}", get(read_page))
+        .merge(super::search_http::routes())
 }
 
 pub fn openapi_json() -> String {
     let mut spec = ApiDoc::openapi();
+    spec.merge(super::search_http::openapi());
     spec.info.license = None;
     let mut json = spec.to_pretty_json().expect("openapi json");
     if !json.ends_with('\n') {
@@ -465,7 +467,7 @@ async fn manager(
     Ok((tenant_id, user_id))
 }
 
-async fn reader(
+pub(crate) async fn reader(
     pool: &chassis::PgPool,
     headers: &HeaderMap,
 ) -> Result<(access::Subject, String), Response> {
@@ -675,7 +677,7 @@ fn identity_failed(err: identity::SessionError) -> Response {
     }
 }
 
-fn failed(err: DeliveryError, missing: &'static str) -> Response {
+pub(crate) fn failed(err: DeliveryError, missing: &'static str) -> Response {
     match err {
         DeliveryError::NotFound => problem(StatusCode::NOT_FOUND, "not_found", missing),
         DeliveryError::SiteNotFound => problem(
@@ -731,6 +733,14 @@ fn failed(err: DeliveryError, missing: &'static str) -> Response {
             tracing::warn!(error = %message, "delivery request failed");
             database_problem()
         }
+        DeliveryError::Search(message) => {
+            tracing::warn!(error = %message, "search request failed");
+            problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "search_unavailable",
+                "search did not answer",
+            )
+        }
     }
 }
 
@@ -742,7 +752,7 @@ fn database_problem() -> Response {
     )
 }
 
-fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
+pub(crate) fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
     let body = Problem {
         r#type: "about:blank",
         title: status.canonical_reason().unwrap_or("Error"),

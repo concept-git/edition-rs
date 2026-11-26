@@ -12,6 +12,8 @@ pub fn routes() -> Router<chassis::PgPool> {
     crate::adapters::routes()
 }
 
+pub use crate::adapters::Search;
+
 pub fn openapi_json() -> String {
     crate::adapters::openapi_json()
 }

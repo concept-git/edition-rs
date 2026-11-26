@@ -22,6 +22,7 @@ pub enum DeliveryError {
     IdempotencyMismatch,
     Database(String),
     ObjectStore(String),
+    Search(String),
 }
 
 impl std::fmt::Display for DeliveryError {
@@ -37,7 +38,9 @@ impl std::fmt::Display for DeliveryError {
             Self::AccountLocked => f.write_str("account locked"),
             Self::TenantFrozen => f.write_str("tenant frozen"),
             Self::IdempotencyMismatch => f.write_str("idempotency fingerprint mismatch"),
-            Self::Database(message) | Self::ObjectStore(message) => f.write_str(message),
+            Self::Database(message) | Self::ObjectStore(message) | Self::Search(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -298,12 +301,37 @@ pub async fn read_page(
     })
 }
 
+pub(crate) struct CurrentPages {
+    pub release_id: Option<Uuid>,
+    pub pages: Vec<ReleasedPage>,
+}
+
+pub(crate) async fn current_pages(
+    pool: &chassis::PgPool,
+    store: &impl DeliveryStore,
+    subject: access::Subject,
+    hostname: &str,
+) -> Result<CurrentPages, DeliveryError> {
+    let (_site, release_id, pages) = load_published(pool, store, subject, hostname).await?;
+    Ok(CurrentPages { release_id, pages })
+}
+
 async fn published(
     pool: &chassis::PgPool,
     store: &impl DeliveryStore,
     subject: access::Subject,
     hostname: &str,
 ) -> Result<(Site, Vec<ReleasedPage>), DeliveryError> {
+    let (site, _release_id, pages) = load_published(pool, store, subject, hostname).await?;
+    Ok((site, pages))
+}
+
+async fn load_published(
+    pool: &chassis::PgPool,
+    store: &impl DeliveryStore,
+    subject: access::Subject,
+    hostname: &str,
+) -> Result<(Site, Option<Uuid>, Vec<ReleasedPage>), DeliveryError> {
     let site = hosted(store, pool, hostname).await?;
     access::authorize_site(pool, subject, site.tenant_id, site.site_id)
         .await
@@ -312,27 +340,27 @@ async fn published(
     let mount = store.find_mount(&mut tx, site.site_id).await?;
     tx.commit().await.map_err(db)?;
     let Some(mount) = mount else {
-        return Ok((site, Vec::new()));
+        return Ok((site, None, Vec::new()));
     };
     let current = release::current_release(pool, site.tenant_id, mount.space_id)
         .await
         .map_err(|err| DeliveryError::Database(err.to_string()))?;
-    let pages = current
-        .map(|release| {
-            release
-                .pages
-                .into_iter()
-                .map(|page| ReleasedPage {
-                    path: page.path,
-                    format: page.format,
-                    revision: page.revision,
-                    content_hash: page.content_hash,
-                    trashed: page.trashed,
-                })
-                .collect()
+    let Some(release) = current else {
+        return Ok((site, None, Vec::new()));
+    };
+    let release_id = release.release_id;
+    let pages = release
+        .pages
+        .into_iter()
+        .map(|page| ReleasedPage {
+            path: page.path,
+            format: page.format,
+            revision: page.revision,
+            content_hash: page.content_hash,
+            trashed: page.trashed,
         })
-        .unwrap_or_default();
-    Ok((site, domain::visible(pages)))
+        .collect();
+    Ok((site, Some(release_id), domain::visible(pages)))
 }
 
 async fn hosted(
