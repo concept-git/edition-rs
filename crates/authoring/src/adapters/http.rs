@@ -26,10 +26,12 @@ pub fn routes() -> Router<chassis::PgPool> {
         )
         .merge(super::pages::routes())
         .merge(super::revisions::routes())
+        .merge(super::toc::routes())
 }
 
 pub fn openapi_json() -> String {
     let mut spec = ApiDoc::openapi();
+    spec.merge(super::toc::openapi());
     spec.info.license = None;
     let mut json = spec.to_pretty_json().expect("openapi json");
     if !json.ends_with('\n') {
@@ -43,7 +45,7 @@ pub fn openapi_json() -> String {
     info(
         title = "Authoring",
         version = "0.1.0",
-        description = "Create a space, save its pages, and restore a historical revision."
+        description = "Create a space, save its pages, restore a historical revision, and arrange its table of contents."
     ),
     paths(
         create_space,
@@ -69,7 +71,7 @@ pub fn openapi_json() -> String {
         super::revisions::RestoreRevisionBody,
         super::revisions::RevisionResponse
     )),
-    tags((name = "authoring", description = "Spaces, pages, and revisions"))
+    tags((name = "authoring", description = "Spaces, pages, revisions, and the table of contents"))
 )]
 struct ApiDoc;
 

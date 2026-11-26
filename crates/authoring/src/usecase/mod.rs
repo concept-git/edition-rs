@@ -17,6 +17,10 @@ pub use revision::{
     ListRevisions, PageRevision, RestoreRevision, list_revisions, restore_revision,
 };
 
+mod toc;
+
+pub use toc::{ReplaceToc, Toc, TocError, TocNode, TocRow, TocStore, read_toc, replace_toc};
+
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
 pub const SPACE_CREATED: &str = "space.created";
