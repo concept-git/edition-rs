@@ -9,12 +9,16 @@ access = { path = "../access" }
 authoring = { path = "../authoring" }
 axum = "0.8"
 chassis = { path = "../chassis" }
+hickory-resolver = { version = "0.25", default-features = false, features = ["tokio", "system-config"] }
 identity = { path = "../identity" }
 release = { path = "../release" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "migrate"] }
+tokio = { version = "1", features = ["net", "time", "io-util"] }
 tracing = "0.1"
 utoipa = { version = "5", features = ["uuid"] }
 uuid = { version = "1", features = ["v7", "serde"] }
+webpki-roots = "1"

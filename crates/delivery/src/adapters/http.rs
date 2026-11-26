@@ -31,14 +31,10 @@ pub fn routes() -> Router<chassis::PgPool> {
         .route("/api/content/pages/{*path}", get(read_page))
 }
 
-pub fn openapi_json() -> String {
+pub(super) fn openapi() -> utoipa::openapi::OpenApi {
     let mut spec = ApiDoc::openapi();
     spec.info.license = None;
-    let mut json = spec.to_pretty_json().expect("openapi json");
-    if !json.ends_with('\n') {
-        json.push('\n');
-    }
-    json
+    spec
 }
 
 struct ReleasedBytes(authoring::Objects);
@@ -57,7 +53,7 @@ impl PageBytes for ReleasedBytes {
     info(
         title = "Delivery",
         version = "0.1.0",
-        description = "Create a private site, mount spaces, and let a granted reader see each space's current release."
+        description = "Create a private site, mount spaces, attach a custom domain, and let a granted reader see each space's current release."
     ),
     paths(create_site, mount_space, remove_mount, open_session, read_site, read_page),
     components(schemas(
@@ -726,6 +722,24 @@ pub(super) fn failed(err: DeliveryError, missing: &'static str) -> Response {
             "idempotency_fingerprint_mismatch",
             "idempotency key was already used with a different request",
         ),
+        DeliveryError::DomainNotVerified => problem(
+            StatusCode::CONFLICT,
+            "domain_not_verified",
+            "dns or the certificate has not passed",
+        ),
+        DeliveryError::HostnameTaken => problem(
+            StatusCode::CONFLICT,
+            "hostname_taken",
+            "hostname is already used",
+        ),
+        DeliveryError::Unavailable(message) => {
+            tracing::warn!(error = %message, "domain check did not answer");
+            problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "verification_unavailable",
+                "dns or the certificate check did not answer",
+            )
+        }
         DeliveryError::ObjectStore(message) => {
             tracing::warn!(error = %message, "object store read failed");
             problem(

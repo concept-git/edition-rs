@@ -47,8 +47,9 @@ impl DeliveryStore for PgStore {
 
     async fn insert_site(&self, tx: &mut Tx, site: &Site) -> Result<(), DeliveryError> {
         sqlx::query(
-            "INSERT INTO delivery.sites (site_id, tenant_id, slug, hostname, visibility)
-             VALUES ($1, $2, $3, $4, $5)",
+            "INSERT INTO delivery.sites
+                (site_id, tenant_id, slug, hostname, visibility, platform_hostname)
+             VALUES ($1, $2, $3, $4, $5, $4)",
         )
         .bind(site.site_id)
         .bind(site.tenant_id)

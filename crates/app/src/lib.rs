@@ -54,11 +54,34 @@ pub async fn boot(pool: &chassis::PgPool) -> Result<(), BootError> {
 pub fn router(pool: chassis::PgPool) -> Router {
     let dir = object_dir();
     let _ = std::fs::create_dir_all(&dir);
-    router_with(pool, &dir)
+    router_with(
+        pool,
+        &dir,
+        delivery::HickoryDns,
+        delivery::RustlsCertificates,
+    )
 }
 
 pub fn router_with_object_dir(pool: chassis::PgPool, object_dir: &Path) -> Router {
-    router_with(pool, object_dir)
+    router_with(
+        pool,
+        object_dir,
+        delivery::HickoryDns,
+        delivery::RustlsCertificates,
+    )
+}
+
+pub fn router_with_domain_checks<D, C>(
+    pool: chassis::PgPool,
+    object_dir: &Path,
+    dns: D,
+    certificates: C,
+) -> Router
+where
+    D: delivery::DnsLookup + Clone + Send + Sync + 'static,
+    C: delivery::CertificateCheck + Clone + Send + Sync + 'static,
+{
+    router_with(pool, object_dir, dns, certificates)
 }
 
 fn object_dir() -> PathBuf {
@@ -67,7 +90,11 @@ fn object_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("edition-rs-objects"))
 }
 
-fn router_with(pool: chassis::PgPool, object_dir: &Path) -> Router {
+fn router_with<D, C>(pool: chassis::PgPool, object_dir: &Path, dns: D, certificates: C) -> Router
+where
+    D: delivery::DnsLookup + Clone + Send + Sync + 'static,
+    C: delivery::CertificateCheck + Clone + Send + Sync + 'static,
+{
     let objects = authoring::Objects::open(object_dir);
     let bundles = release::BundleObjects::open(object_dir);
     let after = release::AfterCurrentHook::new(delivery::ProjectCurrent);
@@ -78,7 +105,7 @@ fn router_with(pool: chassis::PgPool, object_dir: &Path) -> Router {
         .merge(authoring::routes())
         .merge(access::routes())
         .merge(release::routes())
-        .merge(delivery::routes())
+        .merge(delivery::routes_with(dns, certificates))
         .merge(audit::routes())
         .layer(Extension(bundles))
         .layer(Extension(objects))

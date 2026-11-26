@@ -10,8 +10,19 @@ impl Delivery {
     }
 }
 
+pub use crate::adapters::{HickoryDns, RustlsCertificates};
+pub use crate::usecase::{CertificateCheck, DnsLookup};
+
 pub fn routes() -> Router<chassis::PgPool> {
     crate::adapters::routes()
+}
+
+pub fn routes_with<D, C>(dns: D, certificates: C) -> Router<chassis::PgPool>
+where
+    D: DnsLookup + Clone + Send + Sync + 'static,
+    C: CertificateCheck + Clone + Send + Sync + 'static,
+{
+    crate::adapters::routes_with(dns, certificates)
 }
 
 pub fn openapi_json() -> String {

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Delivery",
-    "description": "Create a private site, mount spaces, and let a granted reader see each space's current release.",
+    "description": "Create a private site, mount spaces, attach a custom domain, and let a granted reader see each space's current release.",
     "version": "0.1.0"
   },
   "paths": {
@@ -346,6 +346,246 @@
         }
       }
     },
+    "/tenants/{tenant}/sites/{site}/domains": {
+      "post": {
+        "tags": [
+          "delivery"
+        ],
+        "operationId": "add_domain",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "path",
+            "description": "Tenant id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "site",
+            "in": "path",
+            "description": "Site id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "description": "Bearer session of a member granted this site",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Same key and same hostname returns the first domain",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddDomainBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Custom domain that is not the primary hostname",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainBody"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Rejected input",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainProblem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing bearer token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainProblem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller cannot manage this site",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainProblem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Site was not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Hostname is taken, or the key was reused",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant}/sites/{site}/domains/{domain}/primary": {
+      "post": {
+        "tags": [
+          "delivery"
+        ],
+        "operationId": "promote_domain",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "path",
+            "description": "Tenant id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "site",
+            "in": "path",
+            "description": "Site id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "domain",
+            "in": "path",
+            "description": "Domain id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "description": "Bearer session of a member granted this site",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Same key returns the first promotion",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The domain is the primary hostname",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing bearer token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainProblem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller cannot manage this site",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainProblem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Site or domain was not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "DNS or the certificate has not passed, or the key was reused",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainProblem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The DNS or certificate check did not answer",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DomainProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/tenants/{tenant}/sites/{site}/mounts": {
       "post": {
         "tags": [
@@ -582,6 +822,18 @@
   },
   "components": {
     "schemas": {
+      "AddDomainBody": {
+        "type": "object",
+        "required": [
+          "hostname"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateSiteBody": {
         "type": "object",
         "required": [
@@ -593,6 +845,60 @@
           }
         },
         "additionalProperties": false
+      },
+      "DomainBody": {
+        "type": "object",
+        "required": [
+          "domain_id",
+          "site_id",
+          "hostname",
+          "primary"
+        ],
+        "properties": {
+          "domain_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "hostname": {
+            "type": "string"
+          },
+          "primary": {
+            "type": "boolean"
+          },
+          "site_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "DomainProblem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status",
+          "detail",
+          "code"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          }
+        }
       },
       "ListedPageBody": {
         "type": "object",
@@ -816,6 +1122,10 @@
     {
       "name": "reader",
       "description": "Reading a site by its hostname"
+    },
+    {
+      "name": "delivery",
+      "description": "Custom domains on a site"
     }
   ]
 }
