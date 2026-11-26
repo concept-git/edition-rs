@@ -1,8 +1,9 @@
 use uuid::Uuid;
 
-use crate::domain::Role;
+use crate::domain::{FailureCount, Role, TenantAccess};
 use crate::usecase::{
-    Account, Credentials, IdentityStore, NewSession, NewUser, SessionError, SessionRecord, Tx,
+    Account, Credentials, IdentityStore, NewSession, NewUser, SessionError, SessionRecord,
+    TenantState, Tx,
 };
 
 #[derive(Clone, Copy)]
@@ -120,8 +121,8 @@ impl IdentityStore for PgStore {
         tx: &mut Tx,
         email: &str,
     ) -> Result<Option<Credentials>, SessionError> {
-        let row: Option<(Uuid, String, String)> = sqlx::query_as(
-            "SELECT user_id, email, password_hash
+        let row = sqlx::query_as(
+            "SELECT user_id, email, password_hash, failed_attempts
              FROM identity.users
              WHERE email = $1",
         )
@@ -129,11 +130,80 @@ impl IdentityStore for PgStore {
         .fetch_optional(&mut **tx)
         .await
         .map_err(db)?;
-        Ok(row.map(|(user_id, email, password_hash)| Credentials {
-            user_id,
-            email,
-            password_hash,
-        }))
+        credentials(row)
+    }
+
+    async fn lock_user(
+        &self,
+        tx: &mut Tx,
+        user_id: Uuid,
+    ) -> Result<Option<Credentials>, SessionError> {
+        let row = sqlx::query_as(
+            "SELECT user_id, email, password_hash, failed_attempts
+             FROM identity.users
+             WHERE user_id = $1
+             FOR UPDATE",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+        credentials(row)
+    }
+
+    async fn set_failed_attempts(
+        &self,
+        tx: &mut Tx,
+        user_id: Uuid,
+        attempts: FailureCount,
+    ) -> Result<(), SessionError> {
+        let updated =
+            sqlx::query("UPDATE identity.users SET failed_attempts = $2 WHERE user_id = $1")
+                .bind(user_id)
+                .bind(attempts.as_stored())
+                .execute(&mut **tx)
+                .await
+                .map_err(db)?;
+        if updated.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(SessionError::Database(
+                "user failed attempts were not updated".into(),
+            ))
+        }
+    }
+
+    async fn find_tenant(
+        &self,
+        tx: &mut Tx,
+        tenant_id: Uuid,
+    ) -> Result<Option<TenantState>, SessionError> {
+        tenant(tx, tenant_id, false).await
+    }
+
+    async fn lock_tenant(
+        &self,
+        tx: &mut Tx,
+        tenant_id: Uuid,
+    ) -> Result<Option<TenantState>, SessionError> {
+        tenant(tx, tenant_id, true).await
+    }
+
+    async fn freeze_tenant(
+        &self,
+        tx: &mut Tx,
+        tenant_id: Uuid,
+    ) -> Result<Option<TenantState>, SessionError> {
+        sqlx::query(
+            "UPDATE identity.tenants
+             SET frozen_at = clock_timestamp()
+             WHERE tenant_id = $1 AND frozen_at IS NULL",
+        )
+        .bind(tenant_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        tenant(tx, tenant_id, false).await
     }
 
     async fn find_account(
@@ -240,6 +310,49 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(byte & 0xf) as usize] as char);
     }
     out
+}
+
+fn credentials(
+    row: Option<(Uuid, String, String, i32)>,
+) -> Result<Option<Credentials>, SessionError> {
+    let Some((user_id, email, password_hash, attempts)) = row else {
+        return Ok(None);
+    };
+    let failed_attempts = FailureCount::from_stored(attempts)
+        .ok_or_else(|| SessionError::Database("failed attempts are invalid".into()))?;
+    Ok(Some(Credentials {
+        user_id,
+        email,
+        password_hash,
+        failed_attempts,
+    }))
+}
+
+async fn tenant(
+    tx: &mut Tx,
+    tenant_id: Uuid,
+    for_update: bool,
+) -> Result<Option<TenantState>, SessionError> {
+    let sql = if for_update {
+        "SELECT tenant_id, name, frozen_at IS NOT NULL
+         FROM identity.tenants
+         WHERE tenant_id = $1
+         FOR UPDATE"
+    } else {
+        "SELECT tenant_id, name, frozen_at IS NOT NULL
+         FROM identity.tenants
+         WHERE tenant_id = $1"
+    };
+    let row: Option<(Uuid, String, bool)> = sqlx::query_as(sql)
+        .bind(tenant_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(row.map(|(tenant_id, name, frozen)| TenantState {
+        tenant_id,
+        name,
+        access: TenantAccess::from_persisted(frozen),
+    }))
 }
 
 fn db(err: sqlx::Error) -> SessionError {

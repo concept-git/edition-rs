@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Identity",
-    "description": "Register a tenant owner and use a bearer session.",
+    "description": "Register a tenant owner, sign in, and freeze a tenant.",
     "version": "0.1.0"
   },
   "paths": {
@@ -44,7 +44,17 @@
             }
           },
           "401": {
-            "description": "Wrong email or password",
+            "description": "Wrong email or password, or the account is locked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant is frozen",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -86,6 +96,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Tenant is frozen",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -120,6 +140,16 @@
           },
           "401": {
             "description": "Missing or revoked bearer token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Tenant is frozen",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -222,6 +252,126 @@
           },
           "401": {
             "description": "Missing or revoked bearer token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}": {
+      "get": {
+        "tags": [
+          "tenants"
+        ],
+        "operationId": "show_tenant",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "description": "Tenant id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "description": "Bearer session token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or revoked bearer token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Tenant is not the session tenant",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant_id}/freeze": {
+      "post": {
+        "tags": [
+          "tenants"
+        ],
+        "operationId": "freeze_tenant",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "description": "Tenant id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "description": "Bearer session token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tenant is frozen",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or revoked bearer token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Tenant is not the session tenant",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -361,6 +511,26 @@
             "format": "uuid"
           }
         }
+      },
+      "TenantBody": {
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "name",
+          "frozen"
+        ],
+        "properties": {
+          "frozen": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "tenant_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
       }
     }
   },
@@ -368,6 +538,10 @@
     {
       "name": "auth",
       "description": "Registration and session"
+    },
+    {
+      "name": "tenants",
+      "description": "Tenant freeze"
     }
   ]
 }

@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::PgStore;
 use crate::domain::{Email, Password, TenantName};
-use crate::usecase::{IssuedSession, LoginCommand, RegisterCommand, SessionError};
+use crate::usecase::{IssuedSession, LoginCommand, RegisterCommand, SessionError, TenantState};
 
 const STORE: PgStore = PgStore;
 
@@ -22,6 +22,8 @@ pub fn routes() -> Router<chassis::PgPool> {
         .route("/auth/logout", post(logout))
         .route("/auth/refresh", post(refresh))
         .route("/me", get(me))
+        .route("/tenants/{tenant_id}", get(show_tenant))
+        .route("/tenants/{tenant_id}/freeze", post(freeze_tenant))
 }
 
 pub fn openapi_json() -> String {
@@ -39,11 +41,14 @@ pub fn openapi_json() -> String {
     info(
         title = "Identity",
         version = "0.1.0",
-        description = "Register a tenant owner and use a bearer session."
+        description = "Register a tenant owner, sign in, and freeze a tenant."
     ),
-    paths(register, login, logout, refresh, me),
-    components(schemas(RegisterBody, LoginBody, SessionBody, MeBody, Problem)),
-    tags((name = "auth", description = "Registration and session"))
+    paths(register, login, logout, refresh, me, show_tenant, freeze_tenant),
+    components(schemas(RegisterBody, LoginBody, SessionBody, MeBody, TenantBody, Problem)),
+    tags(
+        (name = "auth", description = "Registration and session"),
+        (name = "tenants", description = "Tenant freeze")
+    )
 )]
 struct ApiDoc;
 
@@ -81,6 +86,13 @@ struct MeBody {
     tenant_id: Uuid,
     email: String,
     role: &'static str,
+}
+
+#[derive(Serialize, ToSchema)]
+struct TenantBody {
+    tenant_id: Uuid,
+    name: String,
+    frozen: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -144,7 +156,8 @@ async fn register(
     responses(
         (status = 200, description = "Owner session", body = SessionBody),
         (status = 400, description = "Rejected input", body = Problem, content_type = "application/problem+json"),
-        (status = 401, description = "Wrong email or password", body = Problem, content_type = "application/problem+json")
+        (status = 401, description = "Wrong email or password, or the account is locked", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Tenant is frozen", body = Problem, content_type = "application/problem+json")
     )
 )]
 async fn login(State(pool): State<chassis::PgPool>, body: Bytes) -> Response {
@@ -175,7 +188,8 @@ async fn login(State(pool): State<chassis::PgPool>, body: Bytes) -> Response {
     params(("Authorization" = String, Header, description = "Bearer session token")),
     responses(
         (status = 204, description = "Session revoked"),
-        (status = 401, description = "Missing or revoked bearer token", body = Problem, content_type = "application/problem+json")
+        (status = 401, description = "Missing or revoked bearer token", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Tenant is frozen", body = Problem, content_type = "application/problem+json")
     )
 )]
 async fn logout(State(pool): State<chassis::PgPool>, headers: HeaderMap) -> Response {
@@ -195,7 +209,8 @@ async fn logout(State(pool): State<chassis::PgPool>, headers: HeaderMap) -> Resp
     params(("Authorization" = String, Header, description = "Bearer session token")),
     responses(
         (status = 200, description = "New session; the presented token no longer works", body = SessionBody),
-        (status = 401, description = "Missing or revoked bearer token", body = Problem, content_type = "application/problem+json")
+        (status = 401, description = "Missing or revoked bearer token", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Tenant is frozen", body = Problem, content_type = "application/problem+json")
     )
 )]
 async fn refresh(State(pool): State<chassis::PgPool>, headers: HeaderMap) -> Response {
@@ -230,6 +245,70 @@ async fn me(State(pool): State<chassis::PgPool>, headers: HeaderMap) -> Response
             role: profile.role.as_str(),
         })
         .into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/tenants/{tenant_id}",
+    tag = "tenants",
+    params(
+        ("tenant_id" = String, Path, description = "Tenant id"),
+        ("Authorization" = String, Header, description = "Bearer session token")
+    ),
+    responses(
+        (status = 200, description = "Tenant", body = TenantBody),
+        (status = 401, description = "Missing or revoked bearer token", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Tenant is not the session tenant", body = Problem, content_type = "application/problem+json")
+    )
+)]
+async fn show_tenant(
+    State(pool): State<chassis::PgPool>,
+    Path(tenant_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return failure(SessionError::Unauthenticated);
+    };
+    let tenant_id = match parse_tenant_id(&tenant_id) {
+        Ok(tenant_id) => tenant_id,
+        Err(err) => return reject(err),
+    };
+    match crate::usecase::tenant(&pool, &STORE, &token, tenant_id).await {
+        Ok(tenant) => Json(tenant_body(tenant)).into_response(),
+        Err(err) => failure(err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/tenants/{tenant_id}/freeze",
+    tag = "tenants",
+    params(
+        ("tenant_id" = String, Path, description = "Tenant id"),
+        ("Authorization" = String, Header, description = "Bearer session token")
+    ),
+    responses(
+        (status = 200, description = "Tenant is frozen", body = TenantBody),
+        (status = 401, description = "Missing or revoked bearer token", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Tenant is not the session tenant", body = Problem, content_type = "application/problem+json")
+    )
+)]
+async fn freeze_tenant(
+    State(pool): State<chassis::PgPool>,
+    Path(tenant_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return failure(SessionError::Unauthenticated);
+    };
+    let tenant_id = match parse_tenant_id(&tenant_id) {
+        Ok(tenant_id) => tenant_id,
+        Err(err) => return reject(err),
+    };
+    match crate::usecase::freeze(&pool, &STORE, &token, tenant_id).await {
+        Ok(tenant) => Json(tenant_body(tenant)).into_response(),
         Err(err) => failure(err),
     }
 }
@@ -313,6 +392,22 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
     }
 }
 
+fn parse_tenant_id(raw: &str) -> Result<Uuid, Rejected> {
+    Uuid::parse_str(raw.trim()).map_err(|_| Rejected {
+        status: StatusCode::BAD_REQUEST,
+        code: "validation_error",
+        detail: "tenant id must be a uuid",
+    })
+}
+
+fn tenant_body(tenant: TenantState) -> TenantBody {
+    TenantBody {
+        tenant_id: tenant.tenant_id,
+        name: tenant.name,
+        frozen: tenant.access.is_frozen(),
+    }
+}
+
 fn session_body(issued: IssuedSession) -> SessionBody {
     SessionBody {
         token: issued.token,
@@ -329,6 +424,21 @@ fn failure(err: SessionError) -> Response {
             StatusCode::UNAUTHORIZED,
             "invalid_credentials",
             "email or password is wrong",
+        ),
+        SessionError::AccountLocked => problem(
+            StatusCode::UNAUTHORIZED,
+            "account_locked",
+            "this account is locked",
+        ),
+        SessionError::TenantFrozen => problem(
+            StatusCode::FORBIDDEN,
+            "tenant_frozen",
+            "this tenant is frozen",
+        ),
+        SessionError::TenantNotFound => problem(
+            StatusCode::NOT_FOUND,
+            "tenant_not_found",
+            "tenant was not found",
         ),
         SessionError::Unauthenticated => problem(
             StatusCode::UNAUTHORIZED,

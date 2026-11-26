@@ -4,13 +4,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::domain::{Email, Password, Role, TenantName};
+use crate::domain::{Email, FailureCount, Password, Role, TenantAccess, TenantName};
 
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
 #[derive(Debug)]
 pub enum SessionError {
     InvalidCredentials,
+    AccountLocked,
+    TenantFrozen,
+    TenantNotFound,
     Unauthenticated,
     IdempotencyMismatch,
     Password,
@@ -21,6 +24,9 @@ impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidCredentials => f.write_str("invalid credentials"),
+            Self::AccountLocked => f.write_str("account locked"),
+            Self::TenantFrozen => f.write_str("tenant frozen"),
+            Self::TenantNotFound => f.write_str("tenant not found"),
             Self::Unauthenticated => f.write_str("unauthenticated"),
             Self::IdempotencyMismatch => f.write_str("idempotency fingerprint mismatch"),
             Self::Password => f.write_str("password hash error"),
@@ -78,6 +84,13 @@ pub struct Credentials {
     pub user_id: Uuid,
     pub email: String,
     pub password_hash: String,
+    pub failed_attempts: FailureCount,
+}
+
+pub struct TenantState {
+    pub tenant_id: Uuid,
+    pub name: String,
+    pub access: TenantAccess,
 }
 
 pub struct Account {
@@ -124,6 +137,37 @@ pub trait IdentityStore {
         tx: &mut Tx,
         email: &str,
     ) -> Result<Option<Credentials>, SessionError>;
+
+    async fn lock_user(
+        &self,
+        tx: &mut Tx,
+        user_id: Uuid,
+    ) -> Result<Option<Credentials>, SessionError>;
+
+    async fn set_failed_attempts(
+        &self,
+        tx: &mut Tx,
+        user_id: Uuid,
+        attempts: FailureCount,
+    ) -> Result<(), SessionError>;
+
+    async fn find_tenant(
+        &self,
+        tx: &mut Tx,
+        tenant_id: Uuid,
+    ) -> Result<Option<TenantState>, SessionError>;
+
+    async fn lock_tenant(
+        &self,
+        tx: &mut Tx,
+        tenant_id: Uuid,
+    ) -> Result<Option<TenantState>, SessionError>;
+
+    async fn freeze_tenant(
+        &self,
+        tx: &mut Tx,
+        tenant_id: Uuid,
+    ) -> Result<Option<TenantState>, SessionError>;
 
     async fn find_account(
         &self,
@@ -213,17 +257,53 @@ pub async fn login(
     let user = store
         .find_user_by_email(&mut tx, cmd.email.as_str())
         .await?;
+    let tenant = match &user {
+        Some(_) => store.find_tenant(&mut tx, cmd.tenant_id).await?,
+        None => None,
+    };
     tx.commit().await.map_err(db)?;
     let Some(user) = user else {
         return Err(SessionError::InvalidCredentials);
     };
-    let accepted = chassis::verify_password(cmd.password.as_str(), &user.password_hash)
-        .map_err(|_| SessionError::Password)?;
-    if !accepted {
+    let Some(tenant) = tenant else {
         return Err(SessionError::InvalidCredentials);
+    };
+    if tenant.access.is_frozen() {
+        return Err(SessionError::TenantFrozen);
+    }
+    if user.failed_attempts.is_locked() {
+        return Err(SessionError::AccountLocked);
     }
 
+    let accepted = chassis::verify_password(cmd.password.as_str(), &user.password_hash)
+        .map_err(|_| SessionError::Password)?;
+
     let mut tx = chassis::begin(pool, cmd.tenant_id).await.map_err(db)?;
+    ensure_open(store, &mut tx, cmd.tenant_id).await?;
+    let Some(user) = store.lock_user(&mut tx, user.user_id).await? else {
+        return Err(SessionError::InvalidCredentials);
+    };
+    if user.failed_attempts.is_locked() {
+        return Err(SessionError::AccountLocked);
+    }
+    if !accepted {
+        let next = user.failed_attempts.after_wrong_password();
+        store
+            .set_failed_attempts(&mut tx, user.user_id, next)
+            .await?;
+        tx.commit().await.map_err(db)?;
+        return Err(if next.is_locked() {
+            SessionError::AccountLocked
+        } else {
+            SessionError::InvalidCredentials
+        });
+    }
+    let Some(cleared) = user.failed_attempts.cleared() else {
+        return Err(SessionError::AccountLocked);
+    };
+    store
+        .set_failed_attempts(&mut tx, user.user_id, cleared)
+        .await?;
     let token = insert_session(store, &mut tx, cmd.tenant_id, user.user_id).await?;
     tx.commit().await.map_err(db)?;
     Ok(IssuedSession {
@@ -243,6 +323,7 @@ pub async fn logout(
         return Err(SessionError::Unauthenticated);
     };
     let mut tx = chassis::begin(pool, session.tenant_id).await.map_err(db)?;
+    ensure_open(store, &mut tx, session.tenant_id).await?;
     let revoked = store.revoke_session(&mut tx, session.session_id).await?;
     if !revoked {
         return Err(SessionError::Unauthenticated);
@@ -260,6 +341,7 @@ pub async fn refresh(
         return Err(SessionError::Unauthenticated);
     };
     let mut tx = chassis::begin(pool, session.tenant_id).await.map_err(db)?;
+    ensure_open(store, &mut tx, session.tenant_id).await?;
     let revoked = store.revoke_session(&mut tx, session.session_id).await?;
     if !revoked {
         return Err(SessionError::Unauthenticated);
@@ -296,6 +378,67 @@ pub async fn me(
         email: account.email,
         role: account.role,
     })
+}
+
+pub async fn tenant(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    token: &str,
+    tenant_id: Uuid,
+) -> Result<TenantState, SessionError> {
+    let session = authenticated(pool, store, token).await?;
+    if session.tenant_id != tenant_id {
+        return Err(SessionError::TenantNotFound);
+    }
+    let mut tx = chassis::begin(pool, session.tenant_id).await.map_err(db)?;
+    let Some(tenant) = store.find_tenant(&mut tx, tenant_id).await? else {
+        return Err(SessionError::TenantNotFound);
+    };
+    tx.commit().await.map_err(db)?;
+    Ok(tenant)
+}
+
+pub async fn freeze(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    token: &str,
+    tenant_id: Uuid,
+) -> Result<TenantState, SessionError> {
+    let session = authenticated(pool, store, token).await?;
+    if session.tenant_id != tenant_id {
+        return Err(SessionError::TenantNotFound);
+    }
+    let mut tx = chassis::begin(pool, session.tenant_id).await.map_err(db)?;
+    let Some(tenant) = store.freeze_tenant(&mut tx, tenant_id).await? else {
+        return Err(SessionError::TenantNotFound);
+    };
+    tx.commit().await.map_err(db)?;
+    Ok(tenant)
+}
+
+async fn authenticated(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    token: &str,
+) -> Result<SessionRecord, SessionError> {
+    live_session(pool, store, token)
+        .await?
+        .ok_or(SessionError::Unauthenticated)
+}
+
+async fn ensure_open(
+    store: &impl IdentityStore,
+    tx: &mut Tx,
+    tenant_id: Uuid,
+) -> Result<(), SessionError> {
+    let Some(tenant) = store.lock_tenant(tx, tenant_id).await? else {
+        return Err(SessionError::Database("tenant is missing".into()));
+    };
+    if tenant.access.is_frozen() {
+        Err(SessionError::TenantFrozen)
+    } else {
+        Ok(())
+    }
 }
 
 async fn replay(

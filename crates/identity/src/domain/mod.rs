@@ -50,6 +50,57 @@ impl std::fmt::Debug for Password {
     }
 }
 
+/// Consecutive wrong passwords for one user. Five locks the account, and a
+/// later correct password cannot clear that lock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FailureCount(u32);
+
+impl FailureCount {
+    pub const LOCK_AT: u32 = 5;
+
+    pub fn from_stored(value: i32) -> Option<Self> {
+        u32::try_from(value).ok().map(Self)
+    }
+
+    pub fn is_locked(self) -> bool {
+        self.0 >= Self::LOCK_AT
+    }
+
+    pub fn after_wrong_password(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+
+    /// `None` once the account is locked, so a success cannot unlock it.
+    pub fn cleared(self) -> Option<Self> {
+        if self.is_locked() {
+            None
+        } else {
+            Some(Self(0))
+        }
+    }
+
+    pub fn as_stored(self) -> i32 {
+        i32::try_from(self.0).unwrap_or(i32::MAX)
+    }
+}
+
+/// A frozen tenant accepts neither a new login nor a change to its data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TenantAccess {
+    Open,
+    Frozen,
+}
+
+impl TenantAccess {
+    pub fn from_persisted(frozen: bool) -> Self {
+        if frozen { Self::Frozen } else { Self::Open }
+    }
+
+    pub fn is_frozen(self) -> bool {
+        matches!(self, Self::Frozen)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct TenantName(String);
 
