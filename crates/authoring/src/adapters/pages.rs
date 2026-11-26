@@ -427,7 +427,7 @@ async fn granted(
     Ok((tenant_id, user_id, space_id))
 }
 
-async fn addressed(
+pub(super) async fn addressed(
     pool: &chassis::PgPool,
     headers: &HeaderMap,
     tenant: &str,
@@ -472,7 +472,7 @@ async fn require_store(objects: &Objects) -> Result<(), Response> {
     }
 }
 
-fn page_response(page: Page) -> PageResponse {
+pub(super) fn page_response(page: Page) -> PageResponse {
     PageResponse {
         page_id: page.page_id,
         tenant_id: page.tenant_id,
@@ -512,6 +512,11 @@ pub(super) fn page_failed(err: AuthoringError) -> Response {
             StatusCode::CONFLICT,
             "path_taken",
             "a page already uses this path",
+        ),
+        AuthoringError::RevisionNotFound => problem(
+            StatusCode::NOT_FOUND,
+            "revision_not_found",
+            "revision was not found",
         ),
         AuthoringError::ObjectStore(message) => {
             tracing::warn!(error = %message, "object store request failed");
