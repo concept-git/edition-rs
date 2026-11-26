@@ -4,7 +4,7 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 成员可以创建空间，并成为该空间上被授权的人
 - [ ] 同一租户里没有该空间授权的成员，读取和修改都被拒绝

@@ -4,7 +4,7 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 连续五次错误口令锁定该用户
 - [ ] 锁定后，正确口令登录也被拒绝

@@ -4,7 +4,7 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 所有者可以创建用户组，并向一个邮箱发出邀请
 - [ ] 邀请消息包含接受链接；测试能观察到收件人和链接
