@@ -7,7 +7,14 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-const SUPERUSER: &str = "postgres://postgres:postgres@127.0.0.1:54329/edition";
+fn superuser() -> String {
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let host = database_url
+        .split_once('@')
+        .map(|(_, host)| host)
+        .expect("DATABASE_URL host");
+    format!("postgres://postgres:postgres@{host}")
+}
 
 fn uniq(label: &str) -> String {
     static N: AtomicU64 = AtomicU64::new(0);
@@ -94,7 +101,7 @@ fn assert_problem(status: StatusCode, content_type: Option<&str>, body: &Value, 
 }
 
 async fn scalar(sql: &str, bind: &str) -> i64 {
-    let pool = chassis::connect(SUPERUSER).await.expect("superuser");
+    let pool = chassis::connect(&superuser()).await.expect("superuser");
     sqlx::query_scalar(sql)
         .bind(bind)
         .fetch_one(&pool)
