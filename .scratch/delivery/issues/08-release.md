@@ -4,7 +4,7 @@
 
 **Blocked by:** 05, 06
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 构建 Release 时复制当时的页面和目录；之后再改页面，这份 Release 的内容不变
 - [ ] 提升把该 Release 设为空间的唯一当前版本

@@ -30,6 +30,7 @@ pub fn routes() -> Router<chassis::PgPool> {
         .route("/tenants/{tenant_id}", get(show_tenant))
         .route("/tenants/{tenant_id}/freeze", post(freeze_tenant))
         .merge(super::team_http::routes())
+        .merge(super::token_http::routes())
 }
 
 pub fn openapi_json() -> String {
@@ -47,7 +48,7 @@ pub fn openapi_json() -> String {
     info(
         title = "Identity",
         version = "0.1.0",
-        description = "Register a tenant owner, add a member, sign in, freeze a tenant, and invite people onto a team."
+        description = "Register a tenant owner, add a member, sign in, freeze a tenant, invite people onto a team, and issue a revocable machine token."
     ),
     paths(
         register,
@@ -59,6 +60,8 @@ pub fn openapi_json() -> String {
         me,
         show_tenant,
         freeze_tenant,
+        super::token_http::issue_token,
+        super::token_http::revoke_token,
         super::team_http::create_team,
         super::team_http::list_members,
         super::team_http::join_team,
@@ -87,13 +90,16 @@ pub fn openapi_json() -> String {
         super::team_http::TeamMemberBody,
         super::team_http::MembersBody,
         super::team_http::TransferBody,
-        super::team_http::OwnershipBody
+        super::team_http::OwnershipBody,
+        super::token_http::IssueTokenBody,
+        super::token_http::TokenBody
     )),
     tags(
         (name = "auth", description = "Registration and session"),
         (name = "tenants", description = "Tenant members and freeze"),
         (name = "teams", description = "Teams, membership, and ownership"),
-        (name = "invitations", description = "Invite a person onto a team")
+        (name = "invitations", description = "Invite a person onto a team"),
+        (name = "tokens", description = "Revocable machine tokens")
     )
 )]
 struct ApiDoc;
@@ -423,6 +429,12 @@ async fn create_member(
     let Some(actor_id) = principal.user_id else {
         return failure(SessionError::Unauthenticated);
     };
+    if !principal
+        .credential
+        .allows(crate::domain::CommandScope::Identity)
+    {
+        return failure(SessionError::InsufficientScope);
+    }
     let key = match idempotency_key(&headers) {
         Ok(key) => key,
         Err(err) => return reject(err),
@@ -649,7 +661,7 @@ fn session_body(issued: IssuedSession) -> SessionBody {
     }
 }
 
-fn failure(err: SessionError) -> Response {
+pub(super) fn failure(err: SessionError) -> Response {
     match err {
         SessionError::InvalidCredentials => problem(
             StatusCode::UNAUTHORIZED,
@@ -680,6 +692,16 @@ fn failure(err: SessionError) -> Response {
             StatusCode::FORBIDDEN,
             "forbidden",
             "the caller is not allowed to add a member",
+        ),
+        SessionError::InsufficientScope => problem(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "this token cannot call identity commands",
+        ),
+        SessionError::NotFound => problem(
+            StatusCode::NOT_FOUND,
+            "token_not_found",
+            "machine token was not found",
         ),
         SessionError::Conflict => problem(
             StatusCode::CONFLICT,
