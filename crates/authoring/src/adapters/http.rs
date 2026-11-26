@@ -315,6 +315,13 @@ pub(super) async fn caller(
             "the caller is not allowed to use this space",
         ));
     }
+    if !principal.credential.allows(identity::CommandScope::Content) {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "this token cannot call content commands",
+        ));
+    }
     let Some(user_id) = principal.user_id else {
         return Err(problem(
             StatusCode::UNAUTHORIZED,

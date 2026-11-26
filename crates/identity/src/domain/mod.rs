@@ -225,3 +225,107 @@ impl PrincipalKind {
         }
     }
 }
+
+/// A management command class. A machine token may hold any subset of these.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CommandScope {
+    Identity,
+    Content,
+    Release,
+    Delivery,
+    Audit,
+}
+
+impl CommandScope {
+    const ALL: [Self; 5] = [
+        Self::Identity,
+        Self::Content,
+        Self::Release,
+        Self::Delivery,
+        Self::Audit,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Identity => "identity",
+            Self::Content => "content",
+            Self::Release => "release",
+            Self::Delivery => "delivery",
+            Self::Audit => "audit",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "identity" => Some(Self::Identity),
+            "content" => Some(Self::Content),
+            "release" => Some(Self::Release),
+            "delivery" => Some(Self::Delivery),
+            "audit" => Some(Self::Audit),
+            _ => None,
+        }
+    }
+
+    fn bit(self) -> u8 {
+        match self {
+            Self::Identity => 1 << 0,
+            Self::Content => 1 << 1,
+            Self::Release => 1 << 2,
+            Self::Delivery => 1 << 3,
+            Self::Audit => 1 << 4,
+        }
+    }
+}
+
+/// The scopes on one machine token. Each scope appears at most once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ScopeSet {
+    bits: u8,
+}
+
+impl ScopeSet {
+    pub fn parse(names: &[String]) -> Result<Self, &'static str> {
+        let mut bits = 0u8;
+        for name in names {
+            let Some(scope) = CommandScope::parse(name.trim()) else {
+                return Err("scope is invalid");
+            };
+            let bit = scope.bit();
+            if bits & bit != 0 {
+                return Err("scope is duplicated");
+            }
+            bits |= bit;
+        }
+        Ok(Self { bits })
+    }
+
+    pub fn contains(self, scope: CommandScope) -> bool {
+        self.bits & scope.bit() != 0
+    }
+
+    /// Identity, content, release, delivery, audit. Request order is not kept.
+    pub fn names(self) -> Vec<&'static str> {
+        CommandScope::ALL
+            .into_iter()
+            .filter(|scope| self.contains(*scope))
+            .map(CommandScope::as_str)
+            .collect()
+    }
+}
+
+/// A member session may call every management command. A machine token may
+/// call only the scopes it was issued.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Credential {
+    Session,
+    Machine(ScopeSet),
+}
+
+impl Credential {
+    pub fn allows(self, scope: CommandScope) -> bool {
+        match self {
+            Self::Session => true,
+            Self::Machine(scopes) => scopes.contains(scope),
+        }
+    }
+}
