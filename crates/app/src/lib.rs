@@ -1,3 +1,6 @@
+use std::path::Path;
+
+use axum::Extension;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -40,26 +43,44 @@ pub async fn boot(pool: &chassis::PgPool) -> Result<(), BootError> {
 }
 
 pub fn router(pool: chassis::PgPool) -> Router {
+    router_with(pool, authoring::Objects::open_default())
+}
+
+pub fn router_with_object_dir(pool: chassis::PgPool, object_dir: &Path) -> Router {
+    router_with(pool, authoring::Objects::open(object_dir))
+}
+
+fn router_with(pool: chassis::PgPool, objects: authoring::Objects) -> Router {
     Router::new()
         .route("/health", get(health))
         .merge(identity::routes())
         .merge(authoring::routes())
         .merge(access::routes())
+        .layer(Extension(objects))
         .with_state(pool)
 }
 
-async fn health(State(pool): State<chassis::PgPool>) -> Response {
-    match chassis::postgres_answers(&pool).await {
-        Ok(()) => (StatusCode::OK, Json(HealthBody { status: "ok" })).into_response(),
-        Err(err) => {
-            tracing::warn!(error = %err, "postgres health check failed");
-            problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "database_unavailable",
-                "Postgres did not answer",
-            )
-        }
+async fn health(
+    State(pool): State<chassis::PgPool>,
+    Extension(objects): Extension<authoring::Objects>,
+) -> Response {
+    if let Err(err) = chassis::postgres_answers(&pool).await {
+        tracing::warn!(error = %err, "postgres health check failed");
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "database_unavailable",
+            "Postgres did not answer",
+        );
     }
+    if !objects.ready().await {
+        tracing::warn!("object store health check failed");
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "object_store_unavailable",
+            "object storage did not answer",
+        );
+    }
+    (StatusCode::OK, Json(HealthBody { status: "ok" })).into_response()
 }
 
 fn problem(status: StatusCode, code: &'static str, detail: &str) -> Response {

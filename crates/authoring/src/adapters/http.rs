@@ -15,7 +15,7 @@ use super::PgStore;
 use crate::domain::{SpaceKind, SpaceName};
 use crate::usecase::{CreateSpace, ModifySpace, SPACE_CREATED, Space, SpaceCreated};
 
-const STORE: PgStore = PgStore;
+pub(super) const STORE: PgStore = PgStore;
 
 pub fn routes() -> Router<chassis::PgPool> {
     Router::new()
@@ -24,6 +24,7 @@ pub fn routes() -> Router<chassis::PgPool> {
             "/tenants/{tenant}/spaces/{space}",
             get(read_space).patch(modify_space),
         )
+        .merge(super::pages::routes())
 }
 
 pub fn openapi_json() -> String {
@@ -38,10 +39,28 @@ pub fn openapi_json() -> String {
 
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "Authoring", version = "0.1.0", description = "Create and change a space."),
-    paths(create_space, read_space, modify_space),
-    components(schemas(CreateSpaceBody, ModifySpaceBody, SpaceBody, Problem)),
-    tags((name = "authoring", description = "Spaces"))
+    info(title = "Authoring", version = "0.1.0", description = "Create a space and save its pages."),
+    paths(
+        create_space,
+        read_space,
+        modify_space,
+        super::pages::create_page,
+        super::pages::read_page,
+        super::pages::save_page,
+        super::pages::discard_page,
+        super::pages::restore_page
+    ),
+    components(schemas(
+        CreateSpaceBody,
+        ModifySpaceBody,
+        SpaceBody,
+        Problem,
+        super::pages::CreatePageBody,
+        super::pages::SavePageBody,
+        super::pages::PageResponse,
+        super::pages::PageProblem
+    )),
+    tags((name = "authoring", description = "Spaces and pages"))
 )]
 struct ApiDoc;
 
@@ -65,7 +84,7 @@ struct SpaceBody {
 }
 
 #[derive(Serialize, ToSchema)]
-struct Problem {
+pub(super) struct Problem {
     #[serde(rename = "type")]
     r#type: &'static str,
     title: &'static str,
@@ -266,7 +285,7 @@ async fn modify_space(
     }
 }
 
-async fn caller(
+pub(super) async fn caller(
     pool: &chassis::PgPool,
     headers: &HeaderMap,
     tenant: &str,
@@ -306,7 +325,7 @@ async fn caller(
     Ok((tenant_id, user_id))
 }
 
-async fn load_granted(
+pub(super) async fn load_granted(
     pool: &chassis::PgPool,
     tenant_id: Uuid,
     user_id: Uuid,
@@ -380,7 +399,7 @@ fn space_body(space: Space) -> SpaceBody {
     }
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Result<String, Response> {
+pub(super) fn idempotency_key(headers: &HeaderMap) -> Result<String, Response> {
     let Some(value) = headers.get("idempotency-key") else {
         return Err(problem(
             StatusCode::BAD_REQUEST,
@@ -441,10 +460,11 @@ fn authoring_failed(err: crate::usecase::AuthoringError) -> Response {
             tracing::warn!(error = %message, "authoring request failed");
             database_problem()
         }
+        other => super::pages::page_failed(other),
     }
 }
 
-fn access_failed(err: access::AccessError) -> Response {
+pub(super) fn access_failed(err: access::AccessError) -> Response {
     match err {
         access::AccessError::Forbidden => problem(
             StatusCode::FORBIDDEN,
@@ -463,7 +483,7 @@ fn access_failed(err: access::AccessError) -> Response {
     }
 }
 
-async fn open_tenant(pool: &chassis::PgPool, tenant_id: Uuid) -> Result<(), Response> {
+pub(super) async fn open_tenant(pool: &chassis::PgPool, tenant_id: Uuid) -> Result<(), Response> {
     identity::require_open_tenant(pool, tenant_id)
         .await
         .map_err(identity_failed)
@@ -488,7 +508,7 @@ fn identity_failed(err: identity::SessionError) -> Response {
     }
 }
 
-fn database_problem() -> Response {
+pub(super) fn database_problem() -> Response {
     problem(
         StatusCode::INTERNAL_SERVER_ERROR,
         "database_error",
@@ -496,7 +516,7 @@ fn database_problem() -> Response {
     )
 }
 
-fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
+pub(super) fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
     let body = Problem {
         r#type: "about:blank",
         title: status.canonical_reason().unwrap_or("Error"),
