@@ -4,7 +4,7 @@
 
 **Blocked by:** 09
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] `GET /api/content/search` 能找到当前 Release 里的页面文字
 - [ ] 草稿和旧 Release 里的文字不会被搜到

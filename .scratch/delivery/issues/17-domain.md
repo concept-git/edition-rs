@@ -4,7 +4,7 @@
 
 **Blocked by:** 09
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 可以为站点添加一个自有域名，添加后它还不是主域名
 - [ ] DNS 或证书尚未通过时，把它设成主域名被拒绝

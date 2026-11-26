@@ -4,7 +4,7 @@
 
 **Blocked by:** 09
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 当前 Release 投影完成后，读者看到的是这一份的全部页面
 - [ ] 投影中途失败时，读者仍看到上一份完整版本，看不到新版本的半份页面
