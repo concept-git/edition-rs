@@ -13,10 +13,28 @@ pub fn routes() -> Router<chassis::PgPool> {
 }
 
 pub use crate::domain::{CommandScope, Credential, PrincipalKind};
-pub use crate::usecase::{Principal, SessionError, USER_ERASED};
+pub use crate::usecase::{ConfirmedMember, IssuedSession, Principal, SessionError, USER_ERASED};
 
 pub async fn authenticate(pool: &chassis::PgPool, token: &str) -> Result<Principal, SessionError> {
     crate::usecase::authenticate(pool, &crate::adapters::PgStore, token).await
+}
+
+pub async fn confirm_member(
+    pool: &chassis::PgPool,
+    tenant_id: uuid::Uuid,
+    email: &str,
+    password: &str,
+) -> Result<ConfirmedMember, SessionError> {
+    crate::usecase::confirm_member(pool, &crate::adapters::PgStore, tenant_id, email, password)
+        .await
+}
+
+pub async fn issue_member_session(
+    pool: &chassis::PgPool,
+    tenant_id: uuid::Uuid,
+    user_id: uuid::Uuid,
+) -> Result<IssuedSession, SessionError> {
+    crate::usecase::issue_member_session(pool, &crate::adapters::PgStore, tenant_id, user_id).await
 }
 
 pub async fn require_open_tenant(

@@ -1,9 +1,8 @@
-//! Site, published reading, and search over the current release.
+//! A private site on a platform hostname, reading only the current release.
 
-pub struct Delivery;
+mod adapters;
+mod api;
+mod domain;
+mod usecase;
 
-impl Delivery {
-    pub fn boot() -> Self {
-        Self
-    }
-}
+pub use api::*;

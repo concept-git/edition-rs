@@ -295,6 +295,25 @@ pub async fn list_releases(
         .collect()
 }
 
+/// Reads the current release in this module's transaction and returns it after commit.
+pub async fn read_current(
+    pool: &chassis::PgPool,
+    store: &impl ReleaseStore,
+    tenant_id: Uuid,
+    space_id: Uuid,
+) -> Result<Option<ReleaseView>, ReleaseError> {
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    let Some(release_id) = store.current(&mut tx, space_id).await? else {
+        tx.commit().await.map_err(db)?;
+        return Ok(None);
+    };
+    let Some(record) = store.find(&mut tx, space_id, release_id).await? else {
+        return Err(database("current release is missing"));
+    };
+    tx.commit().await.map_err(db)?;
+    Ok(Some(present(record, Some(release_id))?))
+}
+
 pub async fn read_release(
     pool: &chassis::PgPool,
     store: &impl ReleaseStore,

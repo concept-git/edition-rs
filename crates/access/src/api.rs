@@ -58,6 +58,32 @@ pub async fn authorize_page(
     .await
 }
 
+pub async fn authorize_site(
+    pool: &chassis::PgPool,
+    subject: Subject,
+    path_tenant: Uuid,
+    site_id: Uuid,
+) -> Result<(), AccessError> {
+    crate::usecase::authorize_site(
+        pool,
+        &crate::adapters::PgStore,
+        subject,
+        path_tenant,
+        site_id,
+    )
+    .await
+}
+
+pub async fn record_site_grant(
+    pool: &chassis::PgPool,
+    tenant_id: Uuid,
+    site_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), AccessError> {
+    crate::usecase::record_site_grant(pool, &crate::adapters::PgStore, tenant_id, site_id, user_id)
+        .await
+}
+
 pub async fn record_member_grant(
     pool: &chassis::PgPool,
     tenant_id: Uuid,

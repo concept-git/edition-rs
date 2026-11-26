@@ -4,7 +4,7 @@
 
 **Blocked by:** 06, 09
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 已发布页面的路径变更后，旧路径在读者端得到重定向
 - [ ] 跟随重定向到达新路径上的当前已发布页面

@@ -4,7 +4,7 @@
 
 **Blocked by:** 09
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 同一个空间可以挂到两个站点，两边的读者都看到该空间的当前 Release
 - [ ] 站点决定 slug，空间决定页面路径；同一站点上两个挂载的路径不能互为前缀

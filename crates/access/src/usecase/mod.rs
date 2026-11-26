@@ -40,11 +40,27 @@ pub struct Grant {
     pub user_id: Uuid,
 }
 
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub struct SiteGrant {
+    pub grant_id: Uuid,
+    pub tenant_id: Uuid,
+    pub site_id: Uuid,
+    pub user_id: Uuid,
+}
+
 pub struct GrantCommand {
     pub idempotency_key: String,
     pub tenant_id: Uuid,
     pub actor_id: Uuid,
     pub space_id: Uuid,
+    pub user_id: Uuid,
+}
+
+pub struct SiteGrantCommand {
+    pub idempotency_key: String,
+    pub tenant_id: Uuid,
+    pub actor_id: Uuid,
+    pub site_id: Uuid,
     pub user_id: Uuid,
 }
 
@@ -83,7 +99,20 @@ pub trait AccessStore {
         user_id: Uuid,
     ) -> Result<bool, AccessError>;
 
+    async fn has_site_grant(
+        &self,
+        tx: &mut Tx,
+        site_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<bool, AccessError>;
+
     async fn insert_grant(&self, tx: &mut Tx, grant: Grant) -> Result<Grant, AccessError>;
+
+    async fn insert_site_grant(
+        &self,
+        tx: &mut Tx,
+        grant: SiteGrant,
+    ) -> Result<SiteGrant, AccessError>;
 
     async fn page_limit(
         &self,
@@ -131,6 +160,97 @@ pub async fn authorize_space(
         Decision::Allow => Ok(()),
         Decision::Deny => deny(),
     }
+}
+
+pub async fn authorize_site(
+    pool: &chassis::PgPool,
+    store: &impl AccessStore,
+    subject: Subject,
+    path_tenant: Uuid,
+    site_id: Uuid,
+) -> Result<(), AccessError> {
+    let tenant_matches =
+        subject.kind == SubjectKind::Member && subject.tenant_id == Some(path_tenant);
+    let site_grant = if tenant_matches {
+        let Some(user_id) = subject.user_id else {
+            return deny();
+        };
+        let mut tx = chassis::begin(pool, path_tenant).await.map_err(db)?;
+        let granted = store.has_site_grant(&mut tx, site_id, user_id).await?;
+        tx.commit().await.map_err(db)?;
+        granted
+    } else {
+        false
+    };
+    match crate::domain::decide(subject.kind, tenant_matches, site_grant) {
+        Decision::Allow => Ok(()),
+        Decision::Deny => deny(),
+    }
+}
+
+pub async fn record_site_grant(
+    pool: &chassis::PgPool,
+    store: &impl AccessStore,
+    tenant_id: Uuid,
+    site_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), AccessError> {
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    store
+        .insert_site_grant(
+            &mut tx,
+            SiteGrant {
+                grant_id: Uuid::now_v7(),
+                tenant_id,
+                site_id,
+                user_id,
+            },
+        )
+        .await?;
+    tx.commit().await.map_err(db)?;
+    Ok(())
+}
+
+pub async fn grant_site(
+    pool: &chassis::PgPool,
+    store: &impl AccessStore,
+    cmd: SiteGrantCommand,
+) -> Result<SiteGrant, AccessError> {
+    let fingerprint = site_fingerprint(&cmd);
+    let mut tx = chassis::begin(pool, cmd.tenant_id).await.map_err(db)?;
+    store
+        .lock(
+            &mut tx,
+            &format!("site-grant\n{}\n{}", cmd.tenant_id, cmd.idempotency_key),
+        )
+        .await?;
+    let allowed = store
+        .has_site_grant(&mut tx, cmd.site_id, cmd.actor_id)
+        .await?;
+    if crate::domain::decide(SubjectKind::Member, true, allowed) == Decision::Deny {
+        return Err(AccessError::Forbidden);
+    }
+    if let Some(existing) = cached(&mut tx, &cmd.idempotency_key, &fingerprint).await? {
+        tx.commit().await.map_err(db)?;
+        return Ok(existing);
+    }
+    let grant = store
+        .insert_site_grant(
+            &mut tx,
+            SiteGrant {
+                grant_id: Uuid::now_v7(),
+                tenant_id: cmd.tenant_id,
+                site_id: cmd.site_id,
+                user_id: cmd.user_id,
+            },
+        )
+        .await?;
+    let body = serde_json::to_vec(&grant).map_err(db)?;
+    chassis::store_idempotency(&mut tx, &cmd.idempotency_key, &fingerprint, &body)
+        .await
+        .map_err(idem)?;
+    tx.commit().await.map_err(db)?;
+    Ok(grant)
 }
 
 pub async fn record_member_grant(
@@ -362,6 +482,16 @@ async fn cached<T: serde::de::DeserializeOwned>(
         chassis::Idempotency::New => Ok(None),
         chassis::Idempotency::Replay(body) => Ok(Some(serde_json::from_slice(&body).map_err(db)?)),
     }
+}
+
+fn site_fingerprint(cmd: &SiteGrantCommand) -> [u8; 32] {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "op": "grant_site",
+        "site_id": cmd.site_id,
+        "user_id": cmd.user_id,
+    }))
+    .expect("fingerprint json");
+    sha256(&body)
 }
 
 fn fingerprint(cmd: &GrantCommand) -> [u8; 32] {

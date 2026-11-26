@@ -1,7 +1,7 @@
 use uuid::Uuid;
 
 use crate::domain::PageLimit;
-use crate::usecase::{AccessError, AccessStore, Grant, PageRestriction, Tx};
+use crate::usecase::{AccessError, AccessStore, Grant, PageRestriction, SiteGrant, Tx};
 
 #[derive(Clone, Copy)]
 pub struct PgStore;
@@ -44,6 +44,60 @@ impl AccessStore for PgStore {
             .await
             .map_err(db)?;
         Ok(())
+    }
+
+    async fn has_site_grant(
+        &self,
+        tx: &mut Tx,
+        site_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<bool, AccessError> {
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM access.site_grants WHERE site_id = $1 AND user_id = $2
+            )",
+        )
+        .bind(site_id)
+        .bind(user_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(found)
+    }
+
+    async fn insert_site_grant(
+        &self,
+        tx: &mut Tx,
+        grant: SiteGrant,
+    ) -> Result<SiteGrant, AccessError> {
+        let inserted: Option<(Uuid,)> = sqlx::query_as(
+            "INSERT INTO access.site_grants (grant_id, tenant_id, site_id, user_id)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (tenant_id, site_id, user_id) DO NOTHING
+             RETURNING grant_id",
+        )
+        .bind(grant.grant_id)
+        .bind(grant.tenant_id)
+        .bind(grant.site_id)
+        .bind(grant.user_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+        let Some((grant_id,)) = inserted else {
+            let existing: (Uuid,) = sqlx::query_as(
+                "SELECT grant_id FROM access.site_grants WHERE site_id = $1 AND user_id = $2",
+            )
+            .bind(grant.site_id)
+            .bind(grant.user_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+            return Ok(SiteGrant {
+                grant_id: existing.0,
+                ..grant
+            });
+        };
+        Ok(SiteGrant { grant_id, ..grant })
     }
 
     async fn has_grant(

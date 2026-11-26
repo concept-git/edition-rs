@@ -392,12 +392,79 @@ pub async fn login(
     store: &impl IdentityStore,
     cmd: LoginCommand,
 ) -> Result<IssuedSession, SessionError> {
-    let mut tx = chassis::begin(pool, cmd.tenant_id).await.map_err(db)?;
-    let user = store
-        .find_user_by_email(&mut tx, cmd.email.as_str())
-        .await?;
+    let (mut tx, user) =
+        open_accepted(pool, store, cmd.tenant_id, &cmd.email, &cmd.password).await?;
+    let token = insert_session(store, &mut tx, cmd.tenant_id, user.user_id).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(IssuedSession {
+        token,
+        tenant_id: cmd.tenant_id,
+        user_id: user.user_id,
+        email: user.email,
+    })
+}
+
+pub struct ConfirmedMember {
+    pub user_id: Uuid,
+    pub email: String,
+}
+
+/// Checks the password and clears the failure count without issuing a session.
+pub async fn confirm_member(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    tenant_id: Uuid,
+    email: &str,
+    password: &str,
+) -> Result<ConfirmedMember, SessionError> {
+    let email = Email::parse(email).map_err(|_| SessionError::InvalidCredentials)?;
+    let password = Password::parse(password).map_err(|_| SessionError::InvalidCredentials)?;
+    let (mut tx, user) = open_accepted(pool, store, tenant_id, &email, &password).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(ConfirmedMember {
+        user_id: user.user_id,
+        email: user.email,
+    })
+}
+
+/// Issues a member session after the caller has already accepted this person.
+pub async fn issue_member_session(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Result<IssuedSession, SessionError> {
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    ensure_open(store, &mut tx, tenant_id).await?;
+    let Some(account) = store.find_account(&mut tx, user_id).await? else {
+        return Err(SessionError::InvalidCredentials);
+    };
+    let token = insert_session(store, &mut tx, tenant_id, user_id).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(IssuedSession {
+        token,
+        tenant_id,
+        user_id,
+        email: account.email,
+    })
+}
+
+struct AcceptedUser {
+    user_id: Uuid,
+    email: String,
+}
+
+async fn open_accepted(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    tenant_id: Uuid,
+    email: &Email,
+    password: &Password,
+) -> Result<(Tx, AcceptedUser), SessionError> {
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    let user = store.find_user_by_email(&mut tx, email.as_str()).await?;
     let tenant = match &user {
-        Some(_) => store.find_tenant(&mut tx, cmd.tenant_id).await?,
+        Some(_) => store.find_tenant(&mut tx, tenant_id).await?,
         None => None,
     };
     tx.commit().await.map_err(db)?;
@@ -414,11 +481,11 @@ pub async fn login(
         return Err(SessionError::AccountLocked);
     }
 
-    let accepted = chassis::verify_password(cmd.password.as_str(), &user.password_hash)
+    let accepted = chassis::verify_password(password.as_str(), &user.password_hash)
         .map_err(|_| SessionError::Password)?;
 
-    let mut tx = chassis::begin(pool, cmd.tenant_id).await.map_err(db)?;
-    ensure_open(store, &mut tx, cmd.tenant_id).await?;
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    ensure_open(store, &mut tx, tenant_id).await?;
     let Some(user) = store.lock_user(&mut tx, user.user_id).await? else {
         return Err(SessionError::InvalidCredentials);
     };
@@ -443,14 +510,13 @@ pub async fn login(
     store
         .set_failed_attempts(&mut tx, user.user_id, cleared)
         .await?;
-    let token = insert_session(store, &mut tx, cmd.tenant_id, user.user_id).await?;
-    tx.commit().await.map_err(db)?;
-    Ok(IssuedSession {
-        token,
-        tenant_id: cmd.tenant_id,
-        user_id: user.user_id,
-        email: user.email,
-    })
+    Ok((
+        tx,
+        AcceptedUser {
+            user_id: user.user_id,
+            email: user.email,
+        },
+    ))
 }
 
 pub async fn logout(

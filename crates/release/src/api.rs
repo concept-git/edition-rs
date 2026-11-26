@@ -26,6 +26,68 @@ pub async fn migrate(pool: &chassis::PgPool) -> Result<(), sqlx::migrate::Migrat
     crate::adapters::migrate(pool).await
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedPage {
+    pub page_id: Uuid,
+    pub path: String,
+    pub format: String,
+    pub revision: i64,
+    pub content_hash: String,
+    pub trashed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedRelease {
+    pub release_id: Uuid,
+    pub space_id: Uuid,
+    pub sequence: i64,
+    pub pages: Vec<PublishedPage>,
+}
+
+#[derive(Debug)]
+pub enum ReleaseReadError {
+    Unavailable(String),
+}
+
+impl std::fmt::Display for ReleaseReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ReleaseReadError {}
+
+/// The current release, read and committed inside the release module.
+pub async fn current_release(
+    pool: &chassis::PgPool,
+    tenant_id: Uuid,
+    space_id: Uuid,
+) -> Result<Option<PublishedRelease>, ReleaseReadError> {
+    match crate::usecase::read_current(pool, &crate::adapters::PgStore, tenant_id, space_id).await {
+        Ok(None) => Ok(None),
+        Ok(Some(view)) => Ok(Some(PublishedRelease {
+            release_id: view.release_id,
+            space_id: view.space_id,
+            sequence: view.sequence,
+            pages: view
+                .pages
+                .into_iter()
+                .map(|page| PublishedPage {
+                    page_id: page.page_id,
+                    path: page.path,
+                    format: page.format,
+                    revision: page.revision,
+                    content_hash: page.content_hash,
+                    trashed: page.trashed,
+                })
+                .collect(),
+        })),
+        Err(err) => Err(ReleaseReadError::Unavailable(err.to_string())),
+    }
+}
+
 /// After an authored page save commits, copy that snapshot and make it current.
 pub struct AuthoredFollow;
 
