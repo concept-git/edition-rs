@@ -2,7 +2,20 @@
 //! outbox claim loop, and sealing a password. Call `sqlx`, `tokio`, `argon2`,
 //! and `aes-gcm` directly. This crate has no product aggregates.
 
+mod idempotency;
+mod outbox;
+mod secret;
+mod tenant;
+
+pub use idempotency::{Idempotency, IdempotencyError, lookup_idempotency, store_idempotency};
+pub use outbox::{Claimed, claim, enqueue, finish, spawn_claim_loop};
+pub use secret::{PasswordError, SealError, hash_password, open, seal, verify_password};
 pub use sqlx::PgPool;
+pub use tenant::begin;
+
+pub async fn migrate(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateError> {
+    sqlx::migrate!("./migrations").run(pool).await
+}
 
 pub struct Chassis;
 
