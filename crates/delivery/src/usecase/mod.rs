@@ -5,6 +5,7 @@ use uuid::Uuid;
 use crate::domain::{self, Hostname, ReleasedPage, Slug, Visibility};
 
 mod mounts;
+pub(crate) mod project;
 
 pub use mounts::{MountRows, RemoveMount};
 
@@ -182,7 +183,7 @@ pub async fn create_site(
 
 pub async fn mount_space(
     pool: &chassis::PgPool,
-    store: &(impl DeliveryStore + mounts::MountRows),
+    store: &(impl DeliveryStore + mounts::MountRows + project::ProjectionStore),
     cmd: MountSpace,
 ) -> Result<Mount, DeliveryError> {
     mounts::attach(pool, store, cmd).await
@@ -223,7 +224,7 @@ pub async fn open_reader_session(
 
 pub async fn read_site(
     pool: &chassis::PgPool,
-    store: &(impl DeliveryStore + mounts::MountRows),
+    store: &(impl DeliveryStore + mounts::MountRows + project::ProjectionStore),
     subject: access::Subject,
     hostname: &str,
 ) -> Result<ReaderSite, DeliveryError> {
@@ -247,7 +248,7 @@ pub async fn read_site(
 
 pub async fn read_page(
     pool: &chassis::PgPool,
-    store: &(impl DeliveryStore + mounts::MountRows),
+    store: &(impl DeliveryStore + mounts::MountRows + project::ProjectionStore),
     bytes: &impl PageBytes,
     subject: access::Subject,
     hostname: &str,
@@ -297,7 +298,7 @@ pub(crate) async fn current_pages(
 
 async fn published(
     pool: &chassis::PgPool,
-    store: &(impl DeliveryStore + mounts::MountRows),
+    store: &(impl DeliveryStore + mounts::MountRows + project::ProjectionStore),
     subject: access::Subject,
     hostname: &str,
 ) -> Result<(Site, Vec<ReleasedPage>), DeliveryError> {

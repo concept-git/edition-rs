@@ -1,6 +1,7 @@
 //! Site names and which published pages a reader may see.
 
 mod prefix;
+pub(crate) mod project;
 
 pub(crate) use prefix::{MountRefusal, admit_mount};
 

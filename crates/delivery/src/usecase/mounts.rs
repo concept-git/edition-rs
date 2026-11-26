@@ -34,7 +34,7 @@ pub trait MountRows {
 
 pub async fn attach(
     pool: &chassis::PgPool,
-    store: &(impl DeliveryStore + MountRows),
+    store: &(impl DeliveryStore + MountRows + super::project::ProjectionStore),
     cmd: MountSpace,
 ) -> Result<Mount, DeliveryError> {
     authoring::load_space(pool, cmd.tenant_id, cmd.space_id)
@@ -53,12 +53,12 @@ pub async fn attach(
         "space_id": cmd.space_id,
     }));
     let mut tx = chassis::begin(pool, cmd.tenant_id).await.map_err(db)?;
-    store
-        .lock(
-            &mut tx,
-            &format!("site-mount\n{}\n{}", cmd.tenant_id, cmd.idempotency_key),
-        )
-        .await?;
+    DeliveryStore::lock(
+        store,
+        &mut tx,
+        &format!("site-mount\n{}\n{}", cmd.tenant_id, cmd.idempotency_key),
+    )
+    .await?;
     if let Some(existing) = cached(&mut tx, &cmd.idempotency_key, &fingerprint).await? {
         tx.commit().await.map_err(db)?;
         return Ok(existing);
@@ -90,6 +90,7 @@ pub async fn attach(
     store.insert_mount(&mut tx, &mount).await?;
     remember(&mut tx, &cmd.idempotency_key, &fingerprint, &mount).await?;
     tx.commit().await.map_err(db)?;
+    super::project::project_current(pool, store, cmd.tenant_id, cmd.space_id).await?;
     Ok(mount)
 }
 
@@ -165,7 +166,7 @@ pub async fn indexed_releases(
 
 pub async fn pages_for_site(
     pool: &chassis::PgPool,
-    store: &impl MountRows,
+    store: &(impl super::DeliveryStore + MountRows + super::project::ProjectionStore),
     tenant_id: Uuid,
     site_id: Uuid,
 ) -> Result<Vec<ReleasedPage>, DeliveryError> {
@@ -174,7 +175,9 @@ pub async fn pages_for_site(
     tx.commit().await.map_err(db)?;
     let mut pages = Vec::new();
     for mount in mounts {
-        pages.extend(current_pages(pool, tenant_id, mount.space_id).await?);
+        pages.extend(
+            super::project::served_pages(pool, store, tenant_id, site_id, mount.space_id).await?,
+        );
     }
     Ok(domain::visible(pages))
 }
