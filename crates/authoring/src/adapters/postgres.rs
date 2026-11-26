@@ -237,6 +237,25 @@ impl AuthoringStore for PgStore {
         .map_err(db)?;
         Ok(row.map(revision_from_row))
     }
+
+    async fn list_pages(
+        &self,
+        tx: &mut Tx,
+        space_id: Uuid,
+    ) -> Result<Vec<StoredPage>, AuthoringError> {
+        let rows: Vec<PageRow> = sqlx::query_as(
+            "SELECT page_id, tenant_id, space_id, path, format, revision, content_hash,
+                    trashed_at IS NOT NULL
+             FROM authoring.pages
+             WHERE space_id = $1
+             ORDER BY path ASC, page_id ASC",
+        )
+        .bind(space_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(rows.into_iter().map(page_from_row).collect())
+    }
 }
 
 type PageRow = (Uuid, Uuid, Uuid, String, String, i64, String, bool);

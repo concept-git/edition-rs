@@ -52,6 +52,11 @@ pub struct CreatePage {
     pub body: PageBody,
 }
 
+pub struct SaveOutcome {
+    pub page: Page,
+    pub fresh: bool,
+}
+
 pub struct SavePage {
     pub idempotency_key: String,
     pub tenant_id: Uuid,
@@ -153,7 +158,7 @@ pub async fn save_page(
     store: &impl AuthoringStore,
     objects: &impl PageObjects,
     cmd: SavePage,
-) -> Result<Page, AuthoringError> {
+) -> Result<SaveOutcome, AuthoringError> {
     let fingerprint = fingerprint(&serde_json::json!({
         "op": "save_page",
         "page_id": cmd.page_id,
@@ -176,7 +181,10 @@ pub async fn save_page(
         .await?;
     if let Some(existing) = cached(&mut tx, &cmd.idempotency_key, &fingerprint).await? {
         tx.commit().await.map_err(db)?;
-        return Ok(existing);
+        return Ok(SaveOutcome {
+            page: existing,
+            fresh: false,
+        });
     }
     let Some(current) = store.lock_page(&mut tx, cmd.page_id).await? else {
         return Err(AuthoringError::NotFound);
@@ -212,7 +220,7 @@ pub async fn save_page(
         .put(&stored.content_hash, cmd.body.as_bytes())
         .await?;
     tx.commit().await.map_err(db)?;
-    Ok(page)
+    Ok(SaveOutcome { page, fresh: true })
 }
 
 pub async fn read_page(

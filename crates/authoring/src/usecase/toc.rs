@@ -174,7 +174,7 @@ fn flatten(nodes: &[TocNode], parent: Option<Uuid>, rows: &mut Vec<TocRow>) {
     }
 }
 
-fn tree(rows: &[TocRow]) -> Vec<TocNode> {
+pub(crate) fn tree(rows: &[TocRow]) -> Vec<TocNode> {
     let mut by_parent: HashMap<Option<Uuid>, Vec<&TocRow>> = HashMap::new();
     for row in rows {
         by_parent.entry(row.parent_id).or_default().push(row);

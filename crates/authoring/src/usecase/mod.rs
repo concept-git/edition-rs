@@ -6,6 +6,7 @@ use crate::domain::{SpaceKind, SpaceName};
 
 mod page;
 mod revision;
+mod snapshot;
 
 pub(crate) use page::StoredPage;
 pub use page::{
@@ -19,6 +20,7 @@ pub use revision::{
 
 mod toc;
 
+pub use snapshot::{CommittedPage, CommittedSnapshot, CommittedToc, read_committed};
 pub use toc::{ReplaceToc, Toc, TocError, TocNode, TocRow, TocStore, read_toc, replace_toc};
 
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
@@ -137,6 +139,12 @@ pub trait AuthoringStore {
         page_id: Uuid,
         revision: i64,
     ) -> Result<Option<StoredRevision>, AuthoringError>;
+
+    async fn list_pages(
+        &self,
+        tx: &mut Tx,
+        space_id: Uuid,
+    ) -> Result<Vec<StoredPage>, AuthoringError>;
 }
 
 pub async fn create_space(

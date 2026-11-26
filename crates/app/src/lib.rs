@@ -39,6 +39,9 @@ pub async fn boot(pool: &chassis::PgPool) -> Result<(), BootError> {
     access::migrate(pool).await.map_err(|err| BootError {
         message: err.to_string(),
     })?;
+    release::migrate(pool).await.map_err(|err| BootError {
+        message: err.to_string(),
+    })?;
     Ok(())
 }
 
@@ -51,12 +54,15 @@ pub fn router_with_object_dir(pool: chassis::PgPool, object_dir: &Path) -> Route
 }
 
 fn router_with(pool: chassis::PgPool, objects: authoring::Objects) -> Router {
+    let follow = authoring::PageSaveHook::new(release::AuthoredFollow);
     Router::new()
         .route("/health", get(health))
         .merge(identity::routes())
         .merge(authoring::routes())
         .merge(access::routes())
+        .merge(release::routes())
         .layer(Extension(objects))
+        .layer(Extension(follow))
         .with_state(pool)
 }
 

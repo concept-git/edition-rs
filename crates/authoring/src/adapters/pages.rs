@@ -15,6 +15,7 @@ use super::http::{
     STORE, caller, database_problem, idempotency_key, load_granted, open_tenant, problem,
 };
 use crate::domain::{PageBody, PageFormat, PagePath, Revision};
+use crate::follow::PageSaveHook;
 use crate::usecase::{
     AuthoringError, CreatePage, DiscardPage, Page, ReadPage, RestorePage, SavePage,
 };
@@ -236,6 +237,7 @@ pub(super) async fn read_page(
 pub(super) async fn save_page(
     State(pool): State<chassis::PgPool>,
     Extension(objects): Extension<Objects>,
+    Extension(hook): Extension<PageSaveHook>,
     Path((tenant, space, page)): Path<(String, String, String)>,
     headers: HeaderMap,
     body: Bytes,
@@ -290,7 +292,13 @@ pub(super) async fn save_page(
     )
     .await
     {
-        Ok(page) => Json(page_response(page)).into_response(),
+        Ok(saved) => {
+            // Authoring has committed. A later promotion uses its own transaction.
+            if saved.fresh {
+                hook.run(&pool, tenant_id, space_id).await;
+            }
+            Json(page_response(saved.page)).into_response()
+        }
         Err(err) => page_failed(err),
     }
 }

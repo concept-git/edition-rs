@@ -1,9 +1,8 @@
 //! Immutable content release: one current version per space, with rollback.
 
-pub struct Release;
+mod adapters;
+mod api;
+mod domain;
+mod usecase;
 
-impl Release {
-    pub fn boot() -> Self {
-        Self
-    }
-}
+pub use api::*;
