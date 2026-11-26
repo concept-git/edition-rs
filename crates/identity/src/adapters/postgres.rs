@@ -579,6 +579,16 @@ impl InviteStore for PgStore {
             .collect()
     }
 
+    async fn user_email(&self, tx: &mut Tx, user_id: Uuid) -> Result<Option<String>, InviteError> {
+        let email: Option<String> =
+            sqlx::query_scalar("SELECT email FROM identity.users WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(invite_db)?;
+        Ok(email)
+    }
+
     async fn set_role(&self, tx: &mut Tx, user_id: Uuid, role: Role) -> Result<(), InviteError> {
         let result = sqlx::query("UPDATE identity.users SET role = $2 WHERE user_id = $1")
             .bind(user_id)

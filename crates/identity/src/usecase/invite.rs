@@ -191,6 +191,8 @@ pub trait InviteStore {
 
     async fn lock_users(&self, tx: &mut Tx, user_id: Uuid) -> Result<Vec<LockedUser>, InviteError>;
 
+    async fn user_email(&self, tx: &mut Tx, user_id: Uuid) -> Result<Option<String>, InviteError>;
+
     async fn set_role(&self, tx: &mut Tx, user_id: Uuid, role: Role) -> Result<(), InviteError>;
 
     async fn delete_user(&self, tx: &mut Tx, user_id: Uuid) -> Result<(), InviteError>;
@@ -482,7 +484,18 @@ pub async fn delete_user(
     if owner_deletion_refused(owner_count, target.role == Role::Owner) {
         return Err(InviteError::LastOwner);
     }
+    let Some(email) = invites.user_email(&mut tx, cmd.user_id).await? else {
+        return Err(InviteError::UserNotFound);
+    };
     invites.delete_user(&mut tx, cmd.user_id).await?;
+    let erased = serde_json::to_vec(&serde_json::json!({
+        "user_id": cmd.user_id,
+        "email": email,
+    }))
+    .map_err(db)?;
+    chassis::enqueue(&mut tx, super::USER_ERASED, &erased)
+        .await
+        .map_err(db)?;
     remember(
         &mut tx,
         &cmd.idempotency_key,

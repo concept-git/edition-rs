@@ -22,6 +22,7 @@ fn compose() -> (
     authoring::Authoring,
     release::Release,
     delivery::Delivery,
+    audit::Audit,
 ) {
     (
         chassis::Chassis::boot(),
@@ -30,5 +31,6 @@ fn compose() -> (
         authoring::Authoring::boot(),
         release::Release::boot(),
         delivery::Delivery::boot(),
+        audit::Audit::boot(),
     )
 }

@@ -13,7 +13,7 @@ pub fn routes() -> Router<chassis::PgPool> {
 }
 
 pub use crate::domain::PrincipalKind;
-pub use crate::usecase::{Principal, SessionError};
+pub use crate::usecase::{Principal, SessionError, USER_ERASED};
 
 pub async fn authenticate(pool: &chassis::PgPool, token: &str) -> Result<Principal, SessionError> {
     crate::usecase::authenticate(pool, &crate::adapters::PgStore, token).await
