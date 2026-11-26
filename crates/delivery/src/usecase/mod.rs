@@ -30,6 +30,7 @@ pub enum DeliveryError {
     IdempotencyMismatch,
     Database(String),
     ObjectStore(String),
+    Search(String),
 }
 
 impl std::fmt::Display for DeliveryError {
@@ -46,7 +47,9 @@ impl std::fmt::Display for DeliveryError {
             Self::AccountLocked => f.write_str("account locked"),
             Self::TenantFrozen => f.write_str("tenant frozen"),
             Self::IdempotencyMismatch => f.write_str("idempotency fingerprint mismatch"),
-            Self::Database(message) | Self::ObjectStore(message) => f.write_str(message),
+            Self::Database(message) | Self::ObjectStore(message) | Self::Search(message) => {
+                f.write_str(message)
+            }
         }
     }
 }
@@ -284,6 +287,33 @@ pub async fn read_page(
             }))
         }
     }
+}
+
+pub(crate) struct CurrentPages {
+    pub release_id: Option<Uuid>,
+    pub releases: Vec<(Uuid, Vec<ReleasedPage>)>,
+}
+
+pub(crate) async fn current_pages(
+    pool: &chassis::PgPool,
+    store: &(impl DeliveryStore + mounts::MountRows),
+    subject: access::Subject,
+    hostname: &str,
+) -> Result<CurrentPages, DeliveryError> {
+    let site = hosted(store, pool, hostname).await?;
+    access::authorize_site(pool, subject, site.tenant_id, site.site_id)
+        .await
+        .map_err(access_err)?;
+    let releases = mounts::indexed_releases(pool, store, site.tenant_id, site.site_id).await?;
+    let release_id = if releases.len() == 1 {
+        Some(releases[0].0)
+    } else {
+        None
+    };
+    Ok(CurrentPages {
+        release_id,
+        releases,
+    })
 }
 
 async fn published(
