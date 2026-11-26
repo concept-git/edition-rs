@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] `POST /tenants/{tenant}/tokens/api` 要求名称、`read`/`write`/`publish` 范围和 `space_id`，缺空间或范围为空被拒绝
 - [ ] 带 `write` 的令牌可以保存它所钉住的空间里的页面，不必另有空间授权
