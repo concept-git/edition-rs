@@ -1,5 +1,10 @@
 //! Site names and which published pages a reader may see.
 
+mod prefix;
+pub(crate) mod project;
+
+pub(crate) use prefix::{MountRefusal, admit_mount};
+
 pub struct Slug(String);
 
 impl Slug {
@@ -64,14 +69,6 @@ pub fn lookup_host(raw: &str) -> Option<String> {
         return None;
     }
     Some(host)
-}
-
-pub fn admit_mount(already_mounted: bool) -> Result<(), &'static str> {
-    if already_mounted {
-        Err("this site already has a mount")
-    } else {
-        Ok(())
-    }
 }
 
 #[derive(Clone)]

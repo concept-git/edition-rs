@@ -160,12 +160,12 @@ pub async fn publish_authored(
     store: &impl ReleaseStore,
     tenant_id: Uuid,
     space_id: Uuid,
-) -> Result<(), ReleaseError> {
+) -> Result<bool, ReleaseError> {
     let space = authoring::load_space(pool, tenant_id, space_id)
         .await
         .map_err(read_err)?;
     if space.kind != "authored" {
-        return Ok(());
+        return Ok(false);
     }
     let snapshot = authoring::read_committed(pool, tenant_id, space_id)
         .await
@@ -184,7 +184,7 @@ pub async fn publish_authored(
     )
     .await?;
     tx.commit().await.map_err(db)?;
-    Ok(())
+    Ok(true)
 }
 
 pub async fn build_release(

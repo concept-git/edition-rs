@@ -3,6 +3,7 @@
 mod adapters;
 mod api;
 mod domain;
+mod follow;
 mod usecase;
 
 pub use api::*;

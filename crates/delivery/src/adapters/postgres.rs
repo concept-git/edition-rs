@@ -75,20 +75,6 @@ impl DeliveryStore for PgStore {
         Ok(row.map(site_from))
     }
 
-    async fn find_mount(&self, tx: &mut Tx, site_id: Uuid) -> Result<Option<Mount>, DeliveryError> {
-        let row: Option<(Uuid, Uuid, Uuid, Uuid, String)> = sqlx::query_as(
-            "SELECT m.mount_id, m.tenant_id, m.site_id, m.space_id, s.slug
-             FROM delivery.mounts m
-             JOIN delivery.sites s ON s.site_id = m.site_id
-             WHERE m.site_id = $1",
-        )
-        .bind(site_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(db)?;
-        Ok(row.map(mount_from))
-    }
-
     async fn insert_mount(&self, tx: &mut Tx, mount: &Mount) -> Result<(), DeliveryError> {
         sqlx::query(
             "INSERT INTO delivery.mounts (mount_id, tenant_id, site_id, space_id)
@@ -136,16 +122,6 @@ fn site_from(row: (Uuid, Uuid, String, String, String)) -> Site {
         slug: row.2,
         hostname: row.3,
         visibility: row.4,
-    }
-}
-
-fn mount_from(row: (Uuid, Uuid, Uuid, Uuid, String)) -> Mount {
-    Mount {
-        mount_id: row.0,
-        tenant_id: row.1,
-        site_id: row.2,
-        space_id: row.3,
-        slug: row.4,
     }
 }
 

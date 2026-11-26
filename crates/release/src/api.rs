@@ -5,6 +5,7 @@ use axum::Router;
 use uuid::Uuid;
 
 pub use crate::adapters::BundleObjects;
+pub use crate::after::{AfterCurrent, AfterCurrentError, AfterCurrentHook};
 
 pub struct Release;
 
@@ -89,7 +90,15 @@ pub async fn current_release(
 }
 
 /// After an authored page save commits, copy that snapshot and make it current.
-pub struct AuthoredFollow;
+pub struct AuthoredFollow {
+    after: AfterCurrentHook,
+}
+
+impl AuthoredFollow {
+    pub fn new(after: AfterCurrentHook) -> Self {
+        Self { after }
+    }
+}
 
 impl authoring::PageSaveFollow for AuthoredFollow {
     fn follow<'a>(
@@ -99,7 +108,7 @@ impl authoring::PageSaveFollow for AuthoredFollow {
         space_id: Uuid,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            if let Err(err) = crate::usecase::publish_authored(
+            match crate::usecase::publish_authored(
                 pool,
                 &crate::adapters::PgStore,
                 tenant_id,
@@ -107,12 +116,26 @@ impl authoring::PageSaveFollow for AuthoredFollow {
             )
             .await
             {
-                tracing::warn!(
-                    %tenant_id,
-                    %space_id,
-                    error = %err,
-                    "page save did not promote a release"
-                );
+                Ok(true) => {
+                    if let Err(err) = self.after.run(pool, tenant_id, space_id).await {
+                        tracing::warn!(
+                            %tenant_id,
+                            %space_id,
+                            code = err.code,
+                            detail = err.detail,
+                            "current release was not projected"
+                        );
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        %tenant_id,
+                        %space_id,
+                        error = %err,
+                        "page save did not promote a release"
+                    );
+                }
             }
             if let Err(err) = crate::usecase::note_synced_save(
                 pool,
