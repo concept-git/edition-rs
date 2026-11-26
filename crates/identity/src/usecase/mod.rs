@@ -6,6 +6,10 @@ use uuid::Uuid;
 
 use crate::domain::{Email, FailureCount, Password, PrincipalKind, Role, TenantAccess, TenantName};
 
+mod invite;
+
+pub use invite::*;
+
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
 #[derive(Debug)]

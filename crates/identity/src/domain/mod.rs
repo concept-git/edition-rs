@@ -124,6 +124,29 @@ impl TenantName {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct TeamName(String);
+
+impl TeamName {
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err("team name is required");
+        }
+        if name.chars().count() > 80 {
+            return Err("team name is too long");
+        }
+        if name.chars().any(|c| c.is_control()) {
+            return Err("team name is invalid");
+        }
+        Ok(Self(name.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Owner,
@@ -145,6 +168,45 @@ impl Role {
             _ => None,
         }
     }
+}
+
+/// A pending invitation can be accepted. Accepted and expired ones cannot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InvitationStatus {
+    Pending,
+    Accepted,
+    Expired,
+}
+
+pub enum InvitationDenial {
+    AlreadyAccepted,
+    Expired,
+}
+
+impl InvitationStatus {
+    pub fn from_row(accepted: bool, expired: bool) -> Self {
+        if accepted {
+            Self::Accepted
+        } else if expired {
+            Self::Expired
+        } else {
+            Self::Pending
+        }
+    }
+
+    pub fn accept(self) -> Result<(), InvitationDenial> {
+        match self {
+            Self::Pending => Ok(()),
+            Self::Accepted => Err(InvitationDenial::AlreadyAccepted),
+            Self::Expired => Err(InvitationDenial::Expired),
+        }
+    }
+}
+
+/// The tenant must keep one owner. Deleting that owner is refused until
+/// ownership has moved to someone else.
+pub fn owner_deletion_refused(owner_count: usize, target_is_owner: bool) -> bool {
+    target_is_owner && owner_count <= 1
 }
 
 /// Session principal. Owners and other tenant users are members.

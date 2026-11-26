@@ -29,6 +29,7 @@ pub fn routes() -> Router<chassis::PgPool> {
         .route("/me", get(me))
         .route("/tenants/{tenant_id}", get(show_tenant))
         .route("/tenants/{tenant_id}/freeze", post(freeze_tenant))
+        .merge(super::team_http::routes())
 }
 
 pub fn openapi_json() -> String {
@@ -46,7 +47,7 @@ pub fn openapi_json() -> String {
     info(
         title = "Identity",
         version = "0.1.0",
-        description = "Register a tenant owner, add a member, sign in, and freeze a tenant."
+        description = "Register a tenant owner, add a member, sign in, freeze a tenant, and invite people onto a team."
     ),
     paths(
         register,
@@ -57,7 +58,14 @@ pub fn openapi_json() -> String {
         create_member,
         me,
         show_tenant,
-        freeze_tenant
+        freeze_tenant,
+        super::team_http::create_team,
+        super::team_http::list_members,
+        super::team_http::join_team,
+        super::team_http::create_invitation,
+        super::team_http::accept_invitation,
+        super::team_http::transfer_ownership,
+        super::team_http::delete_owner
     ),
     components(schemas(
         RegisterBody,
@@ -68,11 +76,24 @@ pub fn openapi_json() -> String {
         MemberCreatedBody,
         MeBody,
         TenantBody,
-        Problem
+        Problem,
+        super::team_http::CreateTeamBody,
+        super::team_http::TeamBody,
+        super::team_http::CreateInvitationBody,
+        super::team_http::InvitationBody,
+        super::team_http::AcceptBody,
+        super::team_http::AcceptedBody,
+        super::team_http::JoinBody,
+        super::team_http::TeamMemberBody,
+        super::team_http::MembersBody,
+        super::team_http::TransferBody,
+        super::team_http::OwnershipBody
     )),
     tags(
         (name = "auth", description = "Registration and session"),
-        (name = "tenants", description = "Tenant members and freeze")
+        (name = "tenants", description = "Tenant members and freeze"),
+        (name = "teams", description = "Teams, membership, and ownership"),
+        (name = "invitations", description = "Invite a person onto a team")
     )
 )]
 struct ApiDoc;
@@ -155,7 +176,7 @@ struct TenantBody {
 }
 
 #[derive(Serialize, ToSchema)]
-struct Problem {
+pub(super) struct Problem {
     #[serde(rename = "type")]
     r#type: &'static str,
     title: &'static str,
@@ -537,17 +558,17 @@ fn login_command(body: LoginBody) -> Result<LoginCommand, Rejected> {
     })
 }
 
-struct Rejected {
+pub(super) struct Rejected {
     status: StatusCode,
     code: &'static str,
     detail: &'static str,
 }
 
-fn reject(err: Rejected) -> Response {
+pub(super) fn reject(err: Rejected) -> Response {
     problem(err.status, err.code, err.detail)
 }
 
-fn invalid(detail: &'static str) -> Rejected {
+pub(super) fn invalid(detail: &'static str) -> Rejected {
     Rejected {
         status: StatusCode::BAD_REQUEST,
         code: "validation_error",
@@ -555,7 +576,7 @@ fn invalid(detail: &'static str) -> Rejected {
     }
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Result<String, Rejected> {
+pub(super) fn idempotency_key(headers: &HeaderMap) -> Result<String, Rejected> {
     let Some(value) = headers.get("idempotency-key") else {
         return Err(Rejected {
             status: StatusCode::BAD_REQUEST,
@@ -580,7 +601,7 @@ fn idempotency_key(headers: &HeaderMap) -> Result<String, Rejected> {
     Ok(key.to_string())
 }
 
-fn bearer(headers: &HeaderMap) -> Option<String> {
+pub(super) fn bearer(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
@@ -689,7 +710,7 @@ fn failure(err: SessionError) -> Response {
     }
 }
 
-fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
+pub(super) fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
     let body = Problem {
         r#type: "about:blank",
         title: status.canonical_reason().unwrap_or("Error"),

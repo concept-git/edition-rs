@@ -38,6 +38,26 @@ pub fn openapi_json() -> String {
     crate::adapters::openapi_json()
 }
 
+/// A message kept in this process when `SMTP_URL` is unset.
+#[derive(Clone, Debug)]
+pub struct RecordedMail {
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+}
+
+/// Messages recorded in this process because `SMTP_URL` is unset.
+pub fn recorded_mail() -> Vec<RecordedMail> {
+    crate::adapters::recorded_mail()
+        .into_iter()
+        .map(|message| RecordedMail {
+            to: message.to,
+            subject: message.subject,
+            body: message.body,
+        })
+        .collect()
+}
+
 /// Apply identity tables. The sqlx table lives in the identity schema so it
 /// does not collide with chassis migrations in `public._sqlx_migrations`.
 pub async fn migrate(pool: &chassis::PgPool) -> Result<(), sqlx::migrate::MigrateError> {
