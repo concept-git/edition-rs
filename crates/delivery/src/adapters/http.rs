@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
+use super::mount_http::__path_remove_mount;
 use super::postgres::PgStore;
 use crate::usecase::{
     CreateSite, DeliveryError, Mount, MountSpace, PageBytes, ReaderPage, ReaderSite, SITE_CREATED,
@@ -24,6 +25,7 @@ pub fn routes() -> Router<chassis::PgPool> {
     Router::new()
         .route("/tenants/{tenant}/sites", post(create_site))
         .route("/tenants/{tenant}/sites/{site}/mounts", post(mount_space))
+        .merge(super::mount_http::routes())
         .route("/auth/session", post(open_session))
         .route("/api/content/site", get(read_site))
         .route("/api/content/pages/{*path}", get(read_page))
@@ -55,9 +57,9 @@ impl PageBytes for ReleasedBytes {
     info(
         title = "Delivery",
         version = "0.1.0",
-        description = "Create a private site, mount one space, and let a granted reader see the current release."
+        description = "Create a private site, mount spaces, and let a granted reader see each space's current release."
     ),
-    paths(create_site, mount_space, open_session, read_site, read_page),
+    paths(create_site, mount_space, remove_mount, open_session, read_site, read_page),
     components(schemas(
         CreateSiteBody,
         SiteBody,
@@ -146,7 +148,7 @@ struct ReaderPageBody {
 }
 
 #[derive(Serialize, ToSchema)]
-struct Problem {
+pub(super) struct Problem {
     #[serde(rename = "type")]
     r#type: &'static str,
     title: &'static str,
@@ -233,12 +235,12 @@ async fn create_site(
     ),
     request_body = MountBody,
     responses(
-        (status = 201, description = "The site's one mount", body = MountResponse),
+        (status = 201, description = "The space is mounted on this site", body = MountResponse),
         (status = 400, description = "Rejected input", body = Problem, content_type = "application/problem+json"),
         (status = 401, description = "Missing bearer token", body = Problem, content_type = "application/problem+json"),
         (status = 403, description = "Caller cannot mount this space", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Site or space was not found", body = Problem, content_type = "application/problem+json"),
-        (status = 409, description = "The site already has a mount, or the key was reused", body = Problem, content_type = "application/problem+json")
+        (status = 409, description = "This space is already mounted, page paths are prefixes, or the key was reused", body = Problem, content_type = "application/problem+json")
     )
 )]
 async fn mount_space(
@@ -416,7 +418,7 @@ async fn read_page(
     }
 }
 
-async fn manager(
+pub(super) async fn manager(
     pool: &chassis::PgPool,
     headers: &HeaderMap,
     tenant: &str,
@@ -626,7 +628,7 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Result<String, Response> {
+pub(super) fn idempotency_key(headers: &HeaderMap) -> Result<String, Response> {
     let Some(value) = headers.get("idempotency-key") else {
         return Err(problem(
             StatusCode::BAD_REQUEST,
@@ -678,7 +680,7 @@ fn identity_failed(err: identity::SessionError) -> Response {
     }
 }
 
-fn failed(err: DeliveryError, missing: &'static str) -> Response {
+pub(super) fn failed(err: DeliveryError, missing: &'static str) -> Response {
     match err {
         DeliveryError::NotFound => problem(StatusCode::NOT_FOUND, "not_found", missing),
         DeliveryError::SiteNotFound => problem(
@@ -689,7 +691,12 @@ fn failed(err: DeliveryError, missing: &'static str) -> Response {
         DeliveryError::AlreadyMounted => problem(
             StatusCode::CONFLICT,
             "site_already_mounted",
-            "this site already has a mount",
+            "this space is already mounted on this site",
+        ),
+        DeliveryError::PathPrefix => problem(
+            StatusCode::CONFLICT,
+            "path_prefix_conflict",
+            "page paths on this site are prefixes of each other",
         ),
         DeliveryError::SlugTaken => {
             problem(StatusCode::CONFLICT, "slug_taken", "slug is already used")
@@ -745,7 +752,7 @@ fn database_problem() -> Response {
     )
 }
 
-fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
+pub(super) fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
     let body = Problem {
         r#type: "about:blank",
         title: status.canonical_reason().unwrap_or("Error"),

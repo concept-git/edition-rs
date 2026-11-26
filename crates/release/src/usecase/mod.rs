@@ -3,11 +3,16 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 mod bundle;
+mod drift;
 
 pub use bundle::{
     AttemptError, BundleView, ExportCommand, ExportJob, ImportCommand, ImportJob, IncomingEntry,
     JobStore, ObjectBytes, RetryExport, RetryImport, export_space, import_bundle, read_export,
     read_import, retry_export, retry_import,
+};
+pub use drift::{
+    ConfirmDrift, DriftRecord, DriftStore, confirm_drift, note_synced_save, record_baseline,
+    reject_unconfirmed, unconfirmed_drift,
 };
 
 use crate::domain::{self, Snapshot};
@@ -26,6 +31,8 @@ pub enum ReleaseError {
     BundleIncomplete,
     ObjectStore(String),
     Database(String),
+    DriftUnconfirmed(Uuid),
+    DriftNotSeen,
 }
 
 impl std::fmt::Display for ReleaseError {
@@ -41,6 +48,10 @@ impl std::fmt::Display for ReleaseError {
             Self::BundleIncomplete => f.write_str("bundle content is not in object storage"),
             Self::ObjectStore(message) => f.write_str(message),
             Self::Database(message) => f.write_str(message),
+            Self::DriftUnconfirmed(_) => f.write_str("a hotfix drifted from the last import"),
+            Self::DriftNotSeen => {
+                f.write_str("confirmation does not cover the drift that was seen")
+            }
         }
     }
 }
@@ -149,12 +160,12 @@ pub async fn publish_authored(
     store: &impl ReleaseStore,
     tenant_id: Uuid,
     space_id: Uuid,
-) -> Result<(), ReleaseError> {
+) -> Result<bool, ReleaseError> {
     let space = authoring::load_space(pool, tenant_id, space_id)
         .await
         .map_err(read_err)?;
     if space.kind != "authored" {
-        return Ok(());
+        return Ok(false);
     }
     let snapshot = authoring::read_committed(pool, tenant_id, space_id)
         .await
@@ -173,7 +184,7 @@ pub async fn publish_authored(
     )
     .await?;
     tx.commit().await.map_err(db)?;
-    Ok(())
+    Ok(true)
 }
 
 pub async fn build_release(

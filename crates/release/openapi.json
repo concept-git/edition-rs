@@ -6,6 +6,106 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/tenants/{tenant}/spaces/{space}/drifts/{drift}/confirm": {
+      "post": {
+        "tags": [
+          "bundle"
+        ],
+        "operationId": "confirm_drift",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "path",
+            "description": "Tenant id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "space",
+            "in": "path",
+            "description": "Space id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "drift",
+            "in": "path",
+            "description": "Drift id returned when import was refused",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "description": "Bearer session of a member granted this space",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Same key and same drift returns the first confirmation",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "This drift may be overwritten by the next import",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfirmedDrift"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing bearer token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobProblem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The drift id is not the one currently seen",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobProblem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/tenants/{tenant}/spaces/{space}/exports": {
       "post": {
         "tags": [
@@ -375,7 +475,7 @@
             }
           },
           "409": {
-            "description": "Authored space or idempotency mismatch",
+            "description": "Authored space, unconfirmed drift, or idempotency mismatch",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1352,6 +1452,23 @@
       "BuildBody": {
         "type": "object"
       },
+      "ConfirmedDrift": {
+        "type": "object",
+        "required": [
+          "drift_id",
+          "space_id"
+        ],
+        "properties": {
+          "drift_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "space_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "DiscardBody": {
         "type": "object",
         "required": [
@@ -1486,6 +1603,13 @@
           },
           "detail": {
             "type": "string"
+          },
+          "drift_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
           },
           "export_id": {
             "type": [

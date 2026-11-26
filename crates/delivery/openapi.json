@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Delivery",
-    "description": "Create a private site, mount one space, and let a granted reader see the current release.",
+    "description": "Create a private site, mount spaces, and let a granted reader see each space's current release.",
     "version": "0.1.0"
   },
   "paths": {
@@ -407,7 +407,7 @@
         },
         "responses": {
           "201": {
-            "description": "The site's one mount",
+            "description": "The space is mounted on this site",
             "content": {
               "application/json": {
                 "schema": {
@@ -457,7 +457,120 @@
             }
           },
           "409": {
-            "description": "The site already has a mount, or the key was reused",
+            "description": "This space is already mounted, page paths are prefixes, or the key was reused",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant}/sites/{site}/mounts/{mount}": {
+      "delete": {
+        "tags": [
+          "delivery"
+        ],
+        "operationId": "remove_mount",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "path",
+            "description": "Tenant id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "site",
+            "in": "path",
+            "description": "Site id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "mount",
+            "in": "path",
+            "description": "Mount id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "description": "Bearer session of a member granted the site and the space",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Same key returns the first removal",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "That mount is gone. Mounts of the same space on other sites stay."
+          },
+          "400": {
+            "description": "Rejected input",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing bearer token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller cannot remove this mount",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Site or mount was not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The key was reused for a different request",
             "content": {
               "application/problem+json": {
                 "schema": {

@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -10,6 +10,7 @@ use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
 use super::postgres::PgStore;
+use crate::after::AfterCurrentHook;
 use crate::usecase::{
     BuildRelease, Discarded, PageView, ReleaseCommand, ReleaseError, ReleaseView, TocView,
 };
@@ -155,6 +156,17 @@ struct Problem {
     status: u16,
     detail: &'static str,
     code: &'static str,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct DriftConflict {
+    #[serde(rename = "type")]
+    r#type: &'static str,
+    title: &'static str,
+    status: u16,
+    detail: &'static str,
+    code: &'static str,
+    drift_id: Uuid,
 }
 
 #[utoipa::path(
@@ -370,10 +382,11 @@ async fn rewrite_release(
 )]
 async fn promote_release(
     State(pool): State<chassis::PgPool>,
+    Extension(after): Extension<AfterCurrentHook>,
     Path((tenant, space, release)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    pointer(&pool, &headers, &tenant, &space, &release, true).await
+    pointer(&pool, &after, &headers, &tenant, &space, &release, true).await
 }
 
 #[utoipa::path(
@@ -398,10 +411,11 @@ async fn promote_release(
 )]
 async fn rollback_release(
     State(pool): State<chassis::PgPool>,
+    Extension(after): Extension<AfterCurrentHook>,
     Path((tenant, space, release)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> Response {
-    pointer(&pool, &headers, &tenant, &space, &release, false).await
+    pointer(&pool, &after, &headers, &tenant, &space, &release, false).await
 }
 
 #[utoipa::path(
@@ -445,6 +459,7 @@ async fn discard_release(
 
 async fn pointer(
     pool: &chassis::PgPool,
+    after: &AfterCurrentHook,
     headers: &HeaderMap,
     tenant: &str,
     space: &str,
@@ -466,7 +481,12 @@ async fn pointer(
         crate::usecase::rollback_release(pool, &STORE, cmd).await
     };
     match result {
-        Ok(release) => Json(release_body(release)).into_response(),
+        Ok(release) => {
+            if let Err(err) = after.run(pool, release.tenant_id, release.space_id).await {
+                return projection_problem(err);
+            }
+            Json(release_body(release)).into_response()
+        }
         Err(err) => failed(err),
     }
 }
@@ -815,7 +835,36 @@ pub(super) fn failed(err: ReleaseError) -> Response {
             tracing::warn!(error = %message, "release request failed");
             database_problem()
         }
+        ReleaseError::DriftUnconfirmed(drift_id) => drift_conflict(drift_id),
+        ReleaseError::DriftNotSeen => problem(
+            StatusCode::CONFLICT,
+            "drift_not_seen",
+            "confirmation does not cover the drift that was seen",
+        ),
     }
+}
+
+pub(super) fn drift_conflict(drift_id: Uuid) -> Response {
+    let body = DriftConflict {
+        r#type: "about:blank",
+        title: StatusCode::CONFLICT
+            .canonical_reason()
+            .unwrap_or("Conflict"),
+        status: StatusCode::CONFLICT.as_u16(),
+        detail: "a hotfix drifted from the last import",
+        code: "drift_unconfirmed",
+        drift_id,
+    };
+    let mut response = (StatusCode::CONFLICT, Json(body)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/problem+json"),
+    );
+    response
+}
+
+fn projection_problem(err: crate::after::AfterCurrentError) -> Response {
+    problem(StatusCode::INTERNAL_SERVER_ERROR, err.code, err.detail)
 }
 
 fn database_problem() -> Response {

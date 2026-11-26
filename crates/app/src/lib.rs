@@ -70,7 +70,8 @@ fn object_dir() -> PathBuf {
 fn router_with(pool: chassis::PgPool, object_dir: &Path) -> Router {
     let objects = authoring::Objects::open(object_dir);
     let bundles = release::BundleObjects::open(object_dir);
-    let follow = authoring::PageSaveHook::new(release::AuthoredFollow);
+    let after = release::AfterCurrentHook::new(delivery::ProjectCurrent);
+    let follow = authoring::PageSaveHook::new(release::AuthoredFollow::new(after.clone()));
     Router::new()
         .route("/health", get(health))
         .merge(identity::routes())
@@ -82,6 +83,7 @@ fn router_with(pool: chassis::PgPool, object_dir: &Path) -> Router {
         .layer(Extension(bundles))
         .layer(Extension(objects))
         .layer(Extension(follow))
+        .layer(Extension(after))
         .with_state(pool)
 }
 
