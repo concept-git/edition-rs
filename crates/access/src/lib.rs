@@ -1,4 +1,4 @@
-//! Grants on spaces. Decisions stay here; authoring keeps the space aggregate.
+//! Space grants and page restrictions. Decisions stay here; authoring keeps pages.
 
 mod adapters;
 mod api;

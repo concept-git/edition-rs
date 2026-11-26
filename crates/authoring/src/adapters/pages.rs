@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use super::Objects;
 use super::http::{
-    STORE, caller, database_problem, idempotency_key, load_granted, open_tenant, problem,
+    STORE, access_failed, authoring_failed, caller, database_problem, idempotency_key,
+    load_granted, open_tenant, problem,
 };
 use crate::domain::{PageBody, PageFormat, PagePath, Revision};
 use crate::usecase::{
@@ -169,12 +170,12 @@ pub(super) async fn create_page(
         ("tenant" = Uuid, Path, description = "Tenant id"),
         ("space" = Uuid, Path, description = "Space id"),
         ("page" = Uuid, Path, description = "Page id"),
-        ("Authorization" = String, Header, description = "Bearer session of a member granted this space")
+        ("Authorization" = String, Header, description = "Bearer session of a member granted this space and kept by any page restriction")
     ),
     responses(
         (status = 200, description = "Page", body = PageResponse),
         (status = 401, description = "Missing or revoked bearer token", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "Caller has no grant, or is an operator", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Caller has no space grant, is left out of a page restriction, or is an operator", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
         (status = 404, description = "Page was not found in this space", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
         (status = 503, description = "Object storage is unavailable", body = crate::adapters::http::Problem, content_type = "application/problem+json")
     )
@@ -186,7 +187,7 @@ pub(super) async fn read_page(
     headers: HeaderMap,
 ) -> Response {
     let (tenant_id, _, space_id, page_id) =
-        match addressed(&pool, &headers, &tenant, &space, &page, false).await {
+        match readable(&pool, &headers, &tenant, &space, &page).await {
             Ok(ids) => ids,
             Err(response) => return response,
         };
@@ -425,6 +426,36 @@ async fn granted(
     let space_id = parse_id(space, "space id must be a uuid")?;
     load_granted(pool, tenant_id, user_id, space_id).await?;
     Ok((tenant_id, user_id, space_id))
+}
+
+async fn readable(
+    pool: &chassis::PgPool,
+    headers: &HeaderMap,
+    tenant: &str,
+    space: &str,
+    page: &str,
+) -> Result<(Uuid, Uuid, Uuid, Uuid), Response> {
+    let (tenant_id, user_id) = caller(pool, headers, tenant).await?;
+    let space_id = parse_id(space, "space id must be a uuid")?;
+    match crate::usecase::read_space(pool, &STORE, tenant_id, space_id).await {
+        Ok(_) => {}
+        Err(err) => return Err(authoring_failed(err)),
+    }
+    let page_id = parse_id(page, "page id must be a uuid")?;
+    let subject = access::Subject {
+        kind: access::SubjectKind::Member,
+        tenant_id: Some(tenant_id),
+        user_id: Some(user_id),
+    };
+    match access::authorize_page(pool, subject, tenant_id, space_id, page_id).await {
+        Ok(()) => Ok((tenant_id, user_id, space_id, page_id)),
+        Err(access::AccessError::Forbidden) => Err(problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the caller is not allowed to read this page",
+        )),
+        Err(err) => Err(access_failed(err)),
+    }
 }
 
 async fn addressed(

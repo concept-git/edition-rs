@@ -15,7 +15,9 @@ use crate::usecase::{Grant, GrantCommand};
 const STORE: PgStore = PgStore;
 
 pub fn routes() -> Router<chassis::PgPool> {
-    Router::new().route("/tenants/{tenant}/grants", post(grant_member))
+    Router::new()
+        .route("/tenants/{tenant}/grants", post(grant_member))
+        .merge(super::restriction::routes())
 }
 
 pub fn openapi_json() -> String {
@@ -30,10 +32,24 @@ pub fn openapi_json() -> String {
 
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "Access", version = "0.1.0", description = "Grant a member access to a space."),
-    paths(grant_member),
-    components(schemas(GrantBody, GrantResponse, Problem)),
-    tags((name = "access", description = "Space grants"))
+    info(
+        title = "Access",
+        version = "0.1.0",
+        description = "Grant a member access to a space, and narrow a page without widening that grant."
+    ),
+    paths(
+        grant_member,
+        super::restriction::restrict_page,
+        super::restriction::clear_page_restriction
+    ),
+    components(schemas(
+        GrantBody,
+        GrantResponse,
+        Problem,
+        super::restriction::RestrictionBody,
+        super::restriction::RestrictionResponse
+    )),
+    tags((name = "access", description = "Space grants and page restrictions"))
 )]
 struct ApiDoc;
 
@@ -54,7 +70,7 @@ struct GrantResponse {
 }
 
 #[derive(Serialize, ToSchema)]
-struct Problem {
+pub(super) struct Problem {
     #[serde(rename = "type")]
     r#type: &'static str,
     title: &'static str,
@@ -172,7 +188,7 @@ async fn grant_member(
     }
 }
 
-fn member_of(principal: &identity::Principal, tenant_id: Uuid) -> Option<Uuid> {
+pub(super) fn member_of(principal: &identity::Principal, tenant_id: Uuid) -> Option<Uuid> {
     if principal.kind == identity::PrincipalKind::Member && principal.tenant_id == Some(tenant_id) {
         principal.user_id
     } else {
@@ -189,7 +205,7 @@ fn grant_body(grant: Grant) -> GrantResponse {
     }
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Result<String, ()> {
+pub(super) fn idempotency_key(headers: &HeaderMap) -> Result<String, ()> {
     let value = headers.get("idempotency-key").ok_or(())?;
     let key = value.to_str().map_err(|_| ())?.trim();
     if key.is_empty() || key.len() > 200 || key.chars().any(|c| c.is_control()) {
@@ -198,7 +214,7 @@ fn idempotency_key(headers: &HeaderMap) -> Result<String, ()> {
     Ok(key.to_string())
 }
 
-fn bearer(headers: &HeaderMap) -> Option<String> {
+pub(super) fn bearer(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
@@ -212,7 +228,7 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-fn identity_failed(err: identity::SessionError) -> Response {
+pub(super) fn identity_failed(err: identity::SessionError) -> Response {
     match err {
         identity::SessionError::Unauthenticated => problem(
             StatusCode::UNAUTHORIZED,
@@ -240,7 +256,7 @@ fn identity_failed(err: identity::SessionError) -> Response {
     }
 }
 
-fn access_failed(err: crate::usecase::AccessError) -> Response {
+pub(super) fn access_failed(err: crate::usecase::AccessError) -> Response {
     match err {
         crate::usecase::AccessError::Forbidden => problem(
             StatusCode::FORBIDDEN,
@@ -263,7 +279,7 @@ fn access_failed(err: crate::usecase::AccessError) -> Response {
     }
 }
 
-fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
+pub(super) fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
     let body = Problem {
         r#type: "about:blank",
         title: status.canonical_reason().unwrap_or("Error"),

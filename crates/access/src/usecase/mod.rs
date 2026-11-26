@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::domain::{Decision, SubjectKind};
+use crate::domain::{Decision, PageLimit, SubjectKind};
 
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
@@ -48,6 +48,31 @@ pub struct GrantCommand {
     pub user_id: Uuid,
 }
 
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+pub struct PageRestriction {
+    pub tenant_id: Uuid,
+    pub space_id: Uuid,
+    pub page_id: Uuid,
+    pub user_ids: Vec<Uuid>,
+}
+
+pub struct RestrictPage {
+    pub idempotency_key: String,
+    pub tenant_id: Uuid,
+    pub actor_id: Uuid,
+    pub space_id: Uuid,
+    pub page_id: Uuid,
+    pub user_ids: Vec<Uuid>,
+}
+
+pub struct ClearPageRestriction {
+    pub idempotency_key: String,
+    pub tenant_id: Uuid,
+    pub actor_id: Uuid,
+    pub space_id: Uuid,
+    pub page_id: Uuid,
+}
+
 pub trait AccessStore {
     async fn lock(&self, tx: &mut Tx, scope: &str) -> Result<(), AccessError>;
 
@@ -59,6 +84,27 @@ pub trait AccessStore {
     ) -> Result<bool, AccessError>;
 
     async fn insert_grant(&self, tx: &mut Tx, grant: Grant) -> Result<Grant, AccessError>;
+
+    async fn page_limit(
+        &self,
+        tx: &mut Tx,
+        space_id: Uuid,
+        page_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<PageLimit, AccessError>;
+
+    async fn replace_restriction(
+        &self,
+        tx: &mut Tx,
+        restriction: &PageRestriction,
+    ) -> Result<(), AccessError>;
+
+    async fn clear_restriction(
+        &self,
+        tx: &mut Tx,
+        space_id: Uuid,
+        page_id: Uuid,
+    ) -> Result<(), AccessError>;
 }
 
 pub async fn authorize_space(
@@ -150,7 +196,165 @@ pub async fn grant_member(
     Ok(grant)
 }
 
-async fn cached(tx: &mut Tx, key: &str, fingerprint: &[u8]) -> Result<Option<Grant>, AccessError> {
+pub async fn authorize_page(
+    pool: &chassis::PgPool,
+    store: &impl AccessStore,
+    subject: Subject,
+    path_tenant: Uuid,
+    space_id: Uuid,
+    page_id: Uuid,
+) -> Result<(), AccessError> {
+    let tenant_matches =
+        subject.kind == SubjectKind::Member && subject.tenant_id == Some(path_tenant);
+    let (member_grant, limit) = if tenant_matches {
+        let Some(user_id) = subject.user_id else {
+            return deny();
+        };
+        let mut tx = chassis::begin(pool, path_tenant).await.map_err(db)?;
+        let member_grant = store.has_grant(&mut tx, space_id, user_id).await?;
+        let limit = store
+            .page_limit(&mut tx, space_id, page_id, user_id)
+            .await?;
+        tx.commit().await.map_err(db)?;
+        (member_grant, limit)
+    } else {
+        (false, PageLimit::Open)
+    };
+    match crate::domain::decide_page(subject.kind, tenant_matches, member_grant, limit) {
+        Decision::Allow => Ok(()),
+        Decision::Deny => deny(),
+    }
+}
+
+pub async fn restrict_page(
+    pool: &chassis::PgPool,
+    store: &impl AccessStore,
+    cmd: RestrictPage,
+) -> Result<PageRestriction, AccessError> {
+    let user_ids = distinct(cmd.user_ids);
+    if user_ids.is_empty() {
+        return Err(AccessError::Forbidden);
+    }
+    let fingerprint =
+        restriction_fingerprint("restrict_page", cmd.space_id, cmd.page_id, &user_ids);
+    let mut tx = begin_page(
+        pool,
+        store,
+        cmd.tenant_id,
+        cmd.actor_id,
+        cmd.space_id,
+        cmd.page_id,
+        &cmd.idempotency_key,
+    )
+    .await?;
+    if let Some(existing) = cached(&mut tx, &cmd.idempotency_key, &fingerprint).await? {
+        tx.commit().await.map_err(db)?;
+        return Ok(existing);
+    }
+    let restriction = PageRestriction {
+        tenant_id: cmd.tenant_id,
+        space_id: cmd.space_id,
+        page_id: cmd.page_id,
+        user_ids,
+    };
+    store.replace_restriction(&mut tx, &restriction).await?;
+    let body = serde_json::to_vec(&restriction).map_err(db)?;
+    chassis::store_idempotency(&mut tx, &cmd.idempotency_key, &fingerprint, &body)
+        .await
+        .map_err(idem)?;
+    tx.commit().await.map_err(db)?;
+    Ok(restriction)
+}
+
+pub async fn clear_page_restriction(
+    pool: &chassis::PgPool,
+    store: &impl AccessStore,
+    cmd: ClearPageRestriction,
+) -> Result<PageRestriction, AccessError> {
+    let fingerprint =
+        restriction_fingerprint("clear_page_restriction", cmd.space_id, cmd.page_id, &[]);
+    let mut tx = begin_page(
+        pool,
+        store,
+        cmd.tenant_id,
+        cmd.actor_id,
+        cmd.space_id,
+        cmd.page_id,
+        &cmd.idempotency_key,
+    )
+    .await?;
+    if let Some(existing) = cached(&mut tx, &cmd.idempotency_key, &fingerprint).await? {
+        tx.commit().await.map_err(db)?;
+        return Ok(existing);
+    }
+    store
+        .clear_restriction(&mut tx, cmd.space_id, cmd.page_id)
+        .await?;
+    let restriction = PageRestriction {
+        tenant_id: cmd.tenant_id,
+        space_id: cmd.space_id,
+        page_id: cmd.page_id,
+        user_ids: Vec::new(),
+    };
+    let body = serde_json::to_vec(&restriction).map_err(db)?;
+    chassis::store_idempotency(&mut tx, &cmd.idempotency_key, &fingerprint, &body)
+        .await
+        .map_err(idem)?;
+    tx.commit().await.map_err(db)?;
+    Ok(restriction)
+}
+
+async fn begin_page(
+    pool: &chassis::PgPool,
+    store: &impl AccessStore,
+    tenant_id: Uuid,
+    actor_id: Uuid,
+    space_id: Uuid,
+    page_id: Uuid,
+    idempotency_key: &str,
+) -> Result<Tx, AccessError> {
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    store
+        .lock(
+            &mut tx,
+            &format!("page-restriction\n{tenant_id}\n{page_id}"),
+        )
+        .await?;
+    store
+        .lock(
+            &mut tx,
+            &format!("page-restriction-key\n{tenant_id}\n{idempotency_key}"),
+        )
+        .await?;
+    let allowed = store.has_grant(&mut tx, space_id, actor_id).await?;
+    if crate::domain::decide(SubjectKind::Member, true, allowed) == Decision::Deny {
+        return Err(AccessError::Forbidden);
+    }
+    Ok(tx)
+}
+
+fn distinct(mut user_ids: Vec<Uuid>) -> Vec<Uuid> {
+    user_ids.sort();
+    user_ids.dedup();
+    user_ids
+}
+
+fn restriction_fingerprint(op: &str, space_id: Uuid, page_id: Uuid, user_ids: &[Uuid]) -> [u8; 32] {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "op": op,
+        "space_id": space_id,
+        "page_id": page_id,
+        "user_ids": user_ids,
+    }))
+    .expect("fingerprint json");
+    sha256(&body)
+}
+
+async fn cached<T: serde::de::DeserializeOwned>(
+    tx: &mut Tx,
+    key: &str,
+    fingerprint: &[u8],
+) -> Result<Option<T>, AccessError> {
     match chassis::lookup_idempotency(tx, key, fingerprint)
         .await
         .map_err(idem)?

@@ -485,7 +485,7 @@
           {
             "name": "Authorization",
             "in": "header",
-            "description": "Bearer session of a member granted this space",
+            "description": "Bearer session of a member granted this space and kept by any page restriction",
             "required": true,
             "schema": {
               "type": "string"
@@ -514,7 +514,7 @@
             }
           },
           "403": {
-            "description": "Caller has no grant, or is an operator",
+            "description": "Caller has no space grant, is left out of a page restriction, or is an operator",
             "content": {
               "application/problem+json": {
                 "schema": {

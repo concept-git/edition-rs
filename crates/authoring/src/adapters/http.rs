@@ -446,7 +446,7 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-fn authoring_failed(err: crate::usecase::AuthoringError) -> Response {
+pub(super) fn authoring_failed(err: crate::usecase::AuthoringError) -> Response {
     match err {
         crate::usecase::AuthoringError::NotFound => {
             problem(StatusCode::NOT_FOUND, "not_found", "space was not found")
