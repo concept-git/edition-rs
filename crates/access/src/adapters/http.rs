@@ -10,13 +10,14 @@ use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
 use super::PgStore;
-use crate::usecase::{Grant, GrantCommand};
+use crate::usecase::{Grant, GrantCommand, SiteGrant, SiteGrantCommand};
 
 const STORE: PgStore = PgStore;
 
 pub fn routes() -> Router<chassis::PgPool> {
     Router::new()
         .route("/tenants/{tenant}/grants", post(grant_member))
+        .route("/tenants/{tenant}/site-grants", post(grant_site))
         .merge(super::restriction::routes())
 }
 
@@ -35,16 +36,19 @@ pub fn openapi_json() -> String {
     info(
         title = "Access",
         version = "0.1.0",
-        description = "Grant a member access to a space, and narrow a page without widening that grant."
+        description = "Grant a member access to a space or a site, and narrow a page without widening that grant."
     ),
     paths(
         grant_member,
+        grant_site,
         super::restriction::restrict_page,
         super::restriction::clear_page_restriction
     ),
     components(schemas(
         GrantBody,
         GrantResponse,
+        SiteGrantBody,
+        SiteGrantResponse,
         Problem,
         super::restriction::RestrictionBody,
         super::restriction::RestrictionResponse
@@ -59,6 +63,22 @@ struct GrantBody {
     space_id: String,
     #[schema(format = Uuid)]
     user_id: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+struct SiteGrantBody {
+    #[schema(format = Uuid)]
+    site_id: String,
+    #[schema(format = Uuid)]
+    user_id: String,
+}
+
+#[derive(Serialize, ToSchema)]
+struct SiteGrantResponse {
+    grant_id: Uuid,
+    tenant_id: Uuid,
+    site_id: Uuid,
+    user_id: Uuid,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -195,6 +215,145 @@ async fn grant_member(
     {
         Ok(grant) => (StatusCode::CREATED, Json(grant_body(grant))).into_response(),
         Err(err) => access_failed(err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/tenants/{tenant}/site-grants",
+    tag = "access",
+    params(
+        ("tenant" = Uuid, Path, description = "Tenant id"),
+        ("Authorization" = String, Header, description = "Bearer session of a member who already has the site"),
+        ("Idempotency-Key" = String, Header, description = "Same key and same body returns the first grant")
+    ),
+    request_body = SiteGrantBody,
+    responses(
+        (status = 201, description = "Site grant", body = SiteGrantResponse),
+        (status = 400, description = "Rejected input", body = Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Missing or revoked bearer token", body = Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Caller cannot grant this site", body = Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Member was not found in the tenant", body = Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Key already used for a different body", body = Problem, content_type = "application/problem+json")
+    )
+)]
+async fn grant_site(
+    State(pool): State<chassis::PgPool>,
+    Path(tenant): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(token) = bearer(&headers) else {
+        return problem(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "bearer token is missing or no longer valid",
+        );
+    };
+    let principal = match identity::authenticate(&pool, &token).await {
+        Ok(principal) => principal,
+        Err(err) => return identity_failed(err),
+    };
+    let Ok(tenant_id) = Uuid::parse_str(tenant.trim()) else {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            "tenant id must be a uuid",
+        );
+    };
+    let Some(actor_id) = member_of(&principal, tenant_id) else {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the caller is not allowed to use this site",
+        );
+    };
+    if !principal
+        .credential
+        .allows(identity::CommandScope::Identity)
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "this token cannot call identity commands",
+        );
+    }
+    if let Err(err) = identity::require_open_tenant(&pool, tenant_id).await {
+        return identity_failed(err);
+    }
+    let Ok(key) = idempotency_key(&headers) else {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "idempotency_key_required",
+            "idempotency key is required",
+        );
+    };
+    let parsed: SiteGrantBody = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                "request body is invalid",
+            );
+        }
+    };
+    let Ok(site_id) = Uuid::parse_str(parsed.site_id.trim()) else {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            "site id must be a uuid",
+        );
+    };
+    let Ok(user_id) = Uuid::parse_str(parsed.user_id.trim()) else {
+        return problem(
+            StatusCode::BAD_REQUEST,
+            "validation_error",
+            "user id must be a uuid",
+        );
+    };
+    match identity::member_exists(&pool, tenant_id, user_id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return problem(StatusCode::NOT_FOUND, "not_found", "member was not found");
+        }
+        Err(err) => return identity_failed(err),
+    }
+    match crate::usecase::grant_site(
+        &pool,
+        &STORE,
+        SiteGrantCommand {
+            idempotency_key: key,
+            tenant_id,
+            actor_id,
+            site_id,
+            user_id,
+        },
+    )
+    .await
+    {
+        Ok(grant) => (StatusCode::CREATED, Json(site_grant_body(grant))).into_response(),
+        Err(err) => site_grant_failed(err),
+    }
+}
+
+fn site_grant_body(grant: SiteGrant) -> SiteGrantResponse {
+    SiteGrantResponse {
+        grant_id: grant.grant_id,
+        tenant_id: grant.tenant_id,
+        site_id: grant.site_id,
+        user_id: grant.user_id,
+    }
+}
+
+fn site_grant_failed(err: crate::usecase::AccessError) -> Response {
+    match err {
+        crate::usecase::AccessError::Forbidden => problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the caller is not allowed to use this site",
+        ),
+        other => access_failed(other),
     }
 }
 

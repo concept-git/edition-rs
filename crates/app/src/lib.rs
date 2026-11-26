@@ -42,6 +42,9 @@ pub async fn boot(pool: &chassis::PgPool) -> Result<(), BootError> {
     release::migrate(pool).await.map_err(|err| BootError {
         message: err.to_string(),
     })?;
+    delivery::migrate(pool).await.map_err(|err| BootError {
+        message: err.to_string(),
+    })?;
     audit::migrate(pool).await.map_err(|err| BootError {
         message: err.to_string(),
     })?;
@@ -64,6 +67,7 @@ fn router_with(pool: chassis::PgPool, objects: authoring::Objects) -> Router {
         .merge(authoring::routes())
         .merge(access::routes())
         .merge(release::routes())
+        .merge(delivery::routes())
         .merge(audit::routes())
         .layer(Extension(objects))
         .layer(Extension(follow))

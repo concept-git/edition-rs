@@ -36,6 +36,12 @@ impl Objects {
         Self::open(&dir)
     }
 
+    pub async fn read_bytes(&self, hash: &str) -> Result<Vec<u8>, String> {
+        PageObjects::get(self, hash)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
     pub async fn ready(&self) -> bool {
         let Some(store) = &self.store else {
             return false;
