@@ -1,0 +1,45 @@
+use axum::extract::State;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, routing::get};
+use serde::Serialize;
+use serde_json::json;
+
+#[derive(Serialize)]
+struct HealthBody {
+    status: &'static str,
+}
+
+pub fn router(pool: chassis::PgPool) -> Router {
+    Router::new().route("/health", get(health)).with_state(pool)
+}
+
+async fn health(State(pool): State<chassis::PgPool>) -> Response {
+    match chassis::postgres_answers(&pool).await {
+        Ok(()) => (StatusCode::OK, Json(HealthBody { status: "ok" })).into_response(),
+        Err(err) => {
+            tracing::warn!(error = %err, "postgres health check failed");
+            problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database_unavailable",
+                "Postgres did not answer",
+            )
+        }
+    }
+}
+
+fn problem(status: StatusCode, code: &'static str, detail: &str) -> Response {
+    let body = json!({
+        "type": "about:blank",
+        "title": status.canonical_reason().unwrap_or("Error"),
+        "status": status.as_u16(),
+        "detail": detail,
+        "code": code,
+    });
+    let mut response = (status, Json(body)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/problem+json"),
+    );
+    response
+}

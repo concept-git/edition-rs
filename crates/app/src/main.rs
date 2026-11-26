@@ -1,23 +1,17 @@
-use axum::{routing::get, Json, Router};
-use serde::Serialize;
-
-#[derive(Serialize)]
-struct Health {
-    status: &'static str,
-}
-
 #[tokio::main]
 async fn main() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let pool = chassis::connect(&database_url).await.expect("postgres");
     let _modules = compose();
-    let app = Router::new().route("/health", get(health));
+    let app = app::router(pool);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080")
         .await
         .expect("bind");
     axum::serve(listener, app).await.expect("serve");
-}
-
-async fn health() -> Json<Health> {
-    Json(Health { status: "ok" })
 }
 
 fn compose() -> (

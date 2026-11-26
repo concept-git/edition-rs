@@ -1,0 +1,18 @@
+# Local Postgres for chassis. Tests and the process read DATABASE_URL:
+# postgres://edition:edition@127.0.0.1:54329/edition
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: edition
+    ports:
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - ./crates/chassis/postgres/init.sql:/docker-entrypoint-initdb.d/01-role.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d edition"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
