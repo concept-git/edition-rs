@@ -4,7 +4,7 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] `POST /auth/register` 创建租户和第一位所有者，返回会话令牌
 - [ ] `POST /auth/login` 用正确口令换取 Bearer 令牌；`GET /me` 认出这个用户
