@@ -2,6 +2,8 @@ mod http;
 mod objects;
 mod pages;
 mod postgres;
+mod toc;
+mod toc_store;
 
 pub(crate) use http::{openapi_json, routes};
 pub use objects::Objects;
