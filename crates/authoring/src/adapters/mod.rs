@@ -2,6 +2,8 @@ mod grouping;
 mod http;
 mod objects;
 mod pages;
+mod path;
+mod path_store;
 mod postgres;
 mod revisions;
 mod toc;

@@ -1,5 +1,7 @@
 //! Site names and which published pages a reader may see.
 
+pub mod redirect;
+
 pub struct Slug(String);
 
 impl Slug {

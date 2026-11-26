@@ -325,7 +325,7 @@ async fn set_life(
     Ok(page)
 }
 
-pub(super) async fn reject(objects: &impl PageObjects, stored: &StoredPage) -> AuthoringError {
+pub(crate) async fn reject(objects: &impl PageObjects, stored: &StoredPage) -> AuthoringError {
     match hydrate(objects, stored).await {
         Ok(page) if stored.trashed => AuthoringError::Trashed(page),
         Ok(page) => AuthoringError::RevisionConflict(page),
@@ -333,7 +333,10 @@ pub(super) async fn reject(objects: &impl PageObjects, stored: &StoredPage) -> A
     }
 }
 
-async fn hydrate(objects: &impl PageObjects, stored: &StoredPage) -> Result<Page, AuthoringError> {
+pub(crate) async fn hydrate(
+    objects: &impl PageObjects,
+    stored: &StoredPage,
+) -> Result<Page, AuthoringError> {
     let bytes = objects.get(&stored.content_hash).await?;
     let body = String::from_utf8(bytes).map_err(db)?;
     Ok(assemble(stored, &body))
@@ -370,7 +373,7 @@ pub(super) async fn enqueue(tx: &mut Tx, stored: &StoredPage) -> Result<(), Auth
     Ok(())
 }
 
-pub(super) async fn remember(
+pub(crate) async fn remember(
     tx: &mut Tx,
     key: &str,
     fingerprint: &[u8],
@@ -383,7 +386,7 @@ pub(super) async fn remember(
     Ok(())
 }
 
-pub(super) async fn cached(
+pub(crate) async fn cached(
     tx: &mut Tx,
     key: &str,
     fingerprint: &[u8],

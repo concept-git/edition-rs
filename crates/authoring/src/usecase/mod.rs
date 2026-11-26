@@ -6,6 +6,7 @@ use crate::domain::{SpaceKind, SpaceName};
 
 pub(crate) mod grouping;
 mod page;
+mod path;
 mod revision;
 mod snapshot;
 
@@ -14,6 +15,7 @@ pub use page::{
     CreatePage, DiscardPage, Page, PageObjects, ReadPage, RestorePage, SavePage, create_page,
     discard_page, read_page, restore_page, save_page,
 };
+pub use path::{ChangePath, PAGE_PATH_CHANGED, PagePathChanged, PathStore, change_path};
 pub(crate) use revision::StoredRevision;
 pub use revision::{
     ListRevisions, PageRevision, RestoreRevision, list_revisions, restore_revision,

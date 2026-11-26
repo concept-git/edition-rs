@@ -2,7 +2,9 @@ use axum::Router;
 use uuid::Uuid;
 
 pub use crate::follow::{PageSaveFollow, PageSaveHook};
-pub use crate::usecase::{CommittedPage, CommittedSnapshot, CommittedToc, Space};
+pub use crate::usecase::{
+    CommittedPage, CommittedSnapshot, CommittedToc, PAGE_PATH_CHANGED, PagePathChanged, Space,
+};
 
 pub struct Authoring;
 

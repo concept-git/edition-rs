@@ -499,7 +499,7 @@ fn page_body(raw: &str) -> Result<PageBody, Response> {
     }
 }
 
-async fn require_store(objects: &Objects) -> Result<(), Response> {
+pub(super) async fn require_store(objects: &Objects) -> Result<(), Response> {
     if objects.ready().await {
         Ok(())
     } else {

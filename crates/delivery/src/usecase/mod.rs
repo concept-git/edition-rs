@@ -4,6 +4,10 @@ use uuid::Uuid;
 
 use crate::domain::{self, Hostname, ReleasedPage, Slug, Visibility};
 
+pub(crate) mod redirect;
+
+pub use redirect::Served;
+
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
 pub const SITE_CREATED: &str = "site.created";
@@ -278,24 +282,42 @@ pub async fn read_site(
 pub async fn read_page(
     pool: &chassis::PgPool,
     store: &impl DeliveryStore,
+    redirects: &impl redirect::RedirectStore,
     bytes: &impl PageBytes,
     subject: access::Subject,
     hostname: &str,
     path: &str,
-) -> Result<ReaderPage, DeliveryError> {
-    let (_, pages) = published(pool, store, subject, hostname).await?;
-    let Some(page) = domain::find(&pages, path) else {
+) -> Result<Served, DeliveryError> {
+    let (site, pages) = published(pool, store, subject, hostname).await?;
+    // Authoring already committed the path. This transaction only records the redirect.
+    let mut tx = chassis::begin(pool, site.tenant_id).await.map_err(db)?;
+    let mount = store.find_mount(&mut tx, site.site_id).await?;
+    if let Some(mount) = &mount {
+        redirect::project(pool, &mut tx, redirects, site.tenant_id, mount.space_id).await?;
+    }
+    let recorded = match &mount {
+        Some(mount) => redirects.list(&mut tx, mount.space_id).await?,
+        None => Vec::new(),
+    };
+    tx.commit().await.map_err(db)?;
+    let Some(hit) = domain::redirect::resolve(&pages, &redirect::hops(&recorded), path) else {
         return Err(DeliveryError::NotFound);
     };
-    let raw = bytes.read(&page.content_hash).await?;
-    let body = String::from_utf8(raw)
-        .map_err(|_| DeliveryError::ObjectStore("published page is not text".to_string()))?;
-    Ok(ReaderPage {
-        path: page.path.clone(),
-        format: page.format.clone(),
-        revision: page.revision,
-        body,
-    })
+    match hit {
+        domain::redirect::Hit::Moved { to_path } => Ok(Served::Moved { to_path }),
+        domain::redirect::Hit::Page { page, path } => {
+            let raw = bytes.read(&page.content_hash).await?;
+            let body = String::from_utf8(raw).map_err(|_| {
+                DeliveryError::ObjectStore("published page is not text".to_string())
+            })?;
+            Ok(Served::Page(ReaderPage {
+                path,
+                format: page.format.clone(),
+                revision: page.revision,
+                body,
+            }))
+        }
+    }
 }
 
 async fn published(

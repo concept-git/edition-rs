@@ -382,6 +382,7 @@ async fn read_site(State(pool): State<chassis::PgPool>, headers: HeaderMap) -> R
     ),
     responses(
         (status = 200, description = "Page from the current release", body = ReaderPageBody),
+        (status = 301, description = "Published page now lives at the Location path"),
         (status = 401, description = "Missing bearer token", body = Problem, content_type = "application/problem+json"),
         (status = 403, description = "Caller has no site grant", body = Problem, content_type = "application/problem+json"),
         (status = 404, description = "Page is not in the current release, or the host is not a site", body = Problem, content_type = "application/problem+json"),
@@ -401,6 +402,7 @@ async fn read_page(
     match crate::usecase::read_page(
         &pool,
         &STORE,
+        &STORE,
         &ReleasedBytes(objects),
         subject,
         &host,
@@ -408,7 +410,8 @@ async fn read_page(
     )
     .await
     {
-        Ok(page) => Json(reader_page(page)).into_response(),
+        Ok(crate::usecase::Served::Page(page)) => Json(reader_page(page)).into_response(),
+        Ok(crate::usecase::Served::Moved { to_path }) => super::redirect_http::moved(&to_path),
         Err(err) => failed(err, "page was not found"),
     }
 }

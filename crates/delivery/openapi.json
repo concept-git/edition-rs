@@ -52,6 +52,9 @@
               }
             }
           },
+          "301": {
+            "description": "Published page now lives at the Location path"
+          },
           "401": {
             "description": "Missing bearer token",
             "content": {
