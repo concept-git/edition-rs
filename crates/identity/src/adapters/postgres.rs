@@ -374,8 +374,8 @@ impl IdentityStore for PgStore {
             .fetch_one(&mut *tx)
             .await
             .map_err(db)?;
-        let row: Option<(Uuid, Uuid, Uuid, Vec<String>)> = sqlx::query_as(
-            "SELECT token_id, tenant_id, user_id, scopes
+        let row: Option<(Uuid, Uuid, Vec<String>)> = sqlx::query_as(
+            "SELECT tenant_id, user_id, scopes
              FROM identity.machine_tokens
              WHERE token_hash = $1 AND revoked_at IS NULL",
         )
@@ -384,14 +384,11 @@ impl IdentityStore for PgStore {
         .await
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
-        Ok(row.map(
-            |(token_id, tenant_id, user_id, scopes)| MachineTokenRecord {
-                token_id,
-                tenant_id,
-                user_id,
-                scopes,
-            },
-        ))
+        Ok(row.map(|(tenant_id, user_id, scopes)| MachineTokenRecord {
+            tenant_id,
+            user_id,
+            scopes,
+        }))
     }
 
     async fn revoke_machine_token(

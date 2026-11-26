@@ -293,7 +293,6 @@ pub struct NewMachineToken<'a> {
 }
 
 pub struct MachineTokenRecord {
-    pub token_id: Uuid,
     pub tenant_id: Uuid,
     pub user_id: Uuid,
     pub scopes: Vec<String>,
