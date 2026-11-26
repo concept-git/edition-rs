@@ -1,3 +1,4 @@
+mod documents;
 mod http;
 mod postgres;
 

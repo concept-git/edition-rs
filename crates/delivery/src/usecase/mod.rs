@@ -4,6 +4,8 @@ use uuid::Uuid;
 
 use crate::domain::{self, Hostname, ReleasedPage, Slug, Visibility};
 
+pub(crate) mod project;
+
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
 pub const SITE_CREATED: &str = "site.created";
@@ -253,7 +255,7 @@ pub async fn open_reader_session(
 
 pub async fn read_site(
     pool: &chassis::PgPool,
-    store: &impl DeliveryStore,
+    store: &(impl DeliveryStore + project::ProjectionStore),
     subject: access::Subject,
     hostname: &str,
 ) -> Result<ReaderSite, DeliveryError> {
@@ -277,7 +279,7 @@ pub async fn read_site(
 
 pub async fn read_page(
     pool: &chassis::PgPool,
-    store: &impl DeliveryStore,
+    store: &(impl DeliveryStore + project::ProjectionStore),
     bytes: &impl PageBytes,
     subject: access::Subject,
     hostname: &str,
@@ -300,7 +302,7 @@ pub async fn read_page(
 
 async fn published(
     pool: &chassis::PgPool,
-    store: &impl DeliveryStore,
+    store: &(impl DeliveryStore + project::ProjectionStore),
     subject: access::Subject,
     hostname: &str,
 ) -> Result<(Site, Vec<ReleasedPage>), DeliveryError> {
@@ -314,24 +316,8 @@ async fn published(
     let Some(mount) = mount else {
         return Ok((site, Vec::new()));
     };
-    let current = release::current_release(pool, site.tenant_id, mount.space_id)
-        .await
-        .map_err(|err| DeliveryError::Database(err.to_string()))?;
-    let pages = current
-        .map(|release| {
-            release
-                .pages
-                .into_iter()
-                .map(|page| ReleasedPage {
-                    path: page.path,
-                    format: page.format,
-                    revision: page.revision,
-                    content_hash: page.content_hash,
-                    trashed: page.trashed,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let pages =
+        project::served_pages(pool, store, site.tenant_id, site.site_id, mount.space_id).await?;
     Ok((site, domain::visible(pages)))
 }
 

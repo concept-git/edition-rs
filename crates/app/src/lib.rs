@@ -60,7 +60,8 @@ pub fn router_with_object_dir(pool: chassis::PgPool, object_dir: &Path) -> Route
 }
 
 fn router_with(pool: chassis::PgPool, objects: authoring::Objects) -> Router {
-    let follow = authoring::PageSaveHook::new(release::AuthoredFollow);
+    let after = release::AfterCurrentHook::new(delivery::ProjectCurrent);
+    let follow = authoring::PageSaveHook::new(release::AuthoredFollow::new(after.clone()));
     Router::new()
         .route("/health", get(health))
         .merge(identity::routes())
@@ -71,6 +72,7 @@ fn router_with(pool: chassis::PgPool, objects: authoring::Objects) -> Router {
         .merge(audit::routes())
         .layer(Extension(objects))
         .layer(Extension(follow))
+        .layer(Extension(after))
         .with_state(pool)
 }
 
