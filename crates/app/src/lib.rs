@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::Extension;
 use axum::extract::State;
@@ -52,19 +52,13 @@ pub async fn boot(pool: &chassis::PgPool) -> Result<(), BootError> {
 }
 
 pub fn router(pool: chassis::PgPool) -> Router {
-    router_with(
-        pool,
-        authoring::Objects::open_default(),
-        delivery::Search::open_default(),
-    )
+    let dir = object_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    router_with(pool, &dir, delivery::Search::open_default())
 }
 
 pub fn router_with_object_dir(pool: chassis::PgPool, object_dir: &Path) -> Router {
-    router_with(
-        pool,
-        authoring::Objects::open(object_dir),
-        delivery::Search::open_default(),
-    )
+    router_with(pool, object_dir, delivery::Search::open_default())
 }
 
 pub fn router_with_object_dir_and_search(
@@ -72,18 +66,18 @@ pub fn router_with_object_dir_and_search(
     object_dir: &Path,
     search_url: &str,
 ) -> Router {
-    router_with(
-        pool,
-        authoring::Objects::open(object_dir),
-        delivery::Search::open(search_url),
-    )
+    router_with(pool, object_dir, delivery::Search::open(search_url))
 }
 
-fn router_with(
-    pool: chassis::PgPool,
-    objects: authoring::Objects,
-    search: delivery::Search,
-) -> Router {
+fn object_dir() -> PathBuf {
+    std::env::var_os("OBJECT_STORE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("edition-rs-objects"))
+}
+
+fn router_with(pool: chassis::PgPool, object_dir: &Path, search: delivery::Search) -> Router {
+    let objects = authoring::Objects::open(object_dir);
+    let bundles = release::BundleObjects::open(object_dir);
     let follow = authoring::PageSaveHook::new(release::AuthoredFollow);
     Router::new()
         .route("/health", get(health))
@@ -93,6 +87,7 @@ fn router_with(
         .merge(release::routes())
         .merge(delivery::routes())
         .merge(audit::routes())
+        .layer(Extension(bundles))
         .layer(Extension(objects))
         .layer(Extension(search))
         .layer(Extension(follow))

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::usecase::{DeliveryError, DeliveryStore, PageBytes};
+use crate::usecase::{DeliveryError, DeliveryStore, MountRows, PageBytes};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -58,7 +58,7 @@ impl Search {
     pub async fn find(
         &self,
         pool: &chassis::PgPool,
-        store: &impl DeliveryStore,
+        store: &(impl DeliveryStore + MountRows),
         bytes: &impl PageBytes,
         subject: access::Subject,
         hostname: &str,
@@ -68,27 +68,32 @@ impl Search {
         if !self.ready().await {
             return Err(DeliveryError::Search("search did not answer".to_string()));
         }
-        let mut docs = Vec::with_capacity(current.pages.len());
-        for page in &current.pages {
-            let raw = bytes.read(&page.content_hash).await?;
-            let body = String::from_utf8(raw).map_err(|_| {
-                DeliveryError::ObjectStore("published page is not text".to_string())
-            })?;
-            docs.push(IndexedPage {
-                id: document_id(&page.path),
-                path: page.path.clone(),
-                revision: page.revision,
-                body,
-            });
+        let release_id = current.release_id;
+        let mut hits = Vec::new();
+        for (release_id, pages) in current.releases {
+            let mut docs = Vec::new();
+            for page in pages {
+                if page.trashed {
+                    continue;
+                }
+                let raw = bytes.read(&page.content_hash).await?;
+                let body = String::from_utf8(raw).map_err(|_| {
+                    DeliveryError::ObjectStore("published page is not text".to_string())
+                })?;
+                docs.push(IndexedPage {
+                    id: document_id(&page.path),
+                    path: page.path,
+                    revision: page.revision,
+                    body,
+                });
+            }
+            if docs.is_empty() {
+                continue;
+            }
+            hits.extend(self.recall(release_id, &docs, query).await?);
         }
-        let hits = match current.release_id {
-            Some(release_id) if !docs.is_empty() => self.recall(release_id, &docs, query).await?,
-            _ => Vec::new(),
-        };
-        Ok(SearchAnswer {
-            release_id: current.release_id,
-            hits,
-        })
+        hits.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(SearchAnswer { release_id, hits })
     }
 
     async fn recall(

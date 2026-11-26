@@ -1,4 +1,6 @@
 mod http;
+mod mount_http;
+mod mount_store;
 mod postgres;
 mod search;
 mod search_http;

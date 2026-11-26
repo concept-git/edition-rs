@@ -4,6 +4,10 @@ use uuid::Uuid;
 
 use crate::domain::{self, Hostname, ReleasedPage, Slug, Visibility};
 
+mod mounts;
+
+pub use mounts::{MountRows, RemoveMount};
+
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
 pub const SITE_CREATED: &str = "site.created";
@@ -13,6 +17,7 @@ pub enum DeliveryError {
     NotFound,
     SiteNotFound,
     AlreadyMounted,
+    PathPrefix,
     SlugTaken,
     Forbidden,
     Invalid(&'static str),
@@ -30,7 +35,8 @@ impl std::fmt::Display for DeliveryError {
         match self {
             Self::NotFound => f.write_str("not found"),
             Self::SiteNotFound => f.write_str("site was not found"),
-            Self::AlreadyMounted => f.write_str("this site already has a mount"),
+            Self::AlreadyMounted => f.write_str("this space is already mounted on this site"),
+            Self::PathPrefix => f.write_str("page paths on this site are prefixes of each other"),
             Self::SlugTaken => f.write_str("slug is already used"),
             Self::Forbidden => f.write_str("forbidden"),
             Self::Invalid(detail) => f.write_str(detail),
@@ -117,8 +123,6 @@ pub trait DeliveryStore {
 
     async fn lock_site(&self, tx: &mut Tx, site_id: Uuid) -> Result<Option<Site>, DeliveryError>;
 
-    async fn find_mount(&self, tx: &mut Tx, site_id: Uuid) -> Result<Option<Mount>, DeliveryError>;
-
     async fn insert_mount(&self, tx: &mut Tx, mount: &Mount) -> Result<(), DeliveryError>;
 
     async fn find_by_hostname(
@@ -178,55 +182,18 @@ pub async fn create_site(
 
 pub async fn mount_space(
     pool: &chassis::PgPool,
-    store: &impl DeliveryStore,
+    store: &(impl DeliveryStore + mounts::MountRows),
     cmd: MountSpace,
 ) -> Result<Mount, DeliveryError> {
-    authoring::load_space(pool, cmd.tenant_id, cmd.space_id)
-        .await
-        .map_err(read_err)?;
-    let actor = access::Subject {
-        kind: access::SubjectKind::Member,
-        tenant_id: Some(cmd.tenant_id),
-        user_id: Some(cmd.actor_id),
-    };
-    access::authorize_space(pool, actor, cmd.tenant_id, cmd.space_id)
-        .await
-        .map_err(access_err)?;
-    access::authorize_site(pool, actor, cmd.tenant_id, cmd.site_id)
-        .await
-        .map_err(access_err)?;
-    let fingerprint = fingerprint(&serde_json::json!({
-        "op": "mount_space",
-        "site_id": cmd.site_id,
-        "space_id": cmd.space_id,
-    }));
-    let mut tx = chassis::begin(pool, cmd.tenant_id).await.map_err(db)?;
-    store
-        .lock(
-            &mut tx,
-            &format!("site-mount\n{}\n{}", cmd.tenant_id, cmd.idempotency_key),
-        )
-        .await?;
-    if let Some(existing) = cached(&mut tx, &cmd.idempotency_key, &fingerprint).await? {
-        tx.commit().await.map_err(db)?;
-        return Ok(existing);
-    }
-    let Some(site) = store.lock_site(&mut tx, cmd.site_id).await? else {
-        return Err(DeliveryError::NotFound);
-    };
-    let mounted = store.find_mount(&mut tx, cmd.site_id).await?.is_some();
-    domain::admit_mount(mounted).map_err(|_| DeliveryError::AlreadyMounted)?;
-    let mount = Mount {
-        mount_id: Uuid::now_v7(),
-        tenant_id: cmd.tenant_id,
-        site_id: site.site_id,
-        space_id: cmd.space_id,
-        slug: site.slug,
-    };
-    store.insert_mount(&mut tx, &mount).await?;
-    remember(&mut tx, &cmd.idempotency_key, &fingerprint, &mount).await?;
-    tx.commit().await.map_err(db)?;
-    Ok(mount)
+    mounts::attach(pool, store, cmd).await
+}
+
+pub async fn remove_mount(
+    pool: &chassis::PgPool,
+    store: &(impl DeliveryStore + mounts::MountRows),
+    cmd: RemoveMount,
+) -> Result<(), DeliveryError> {
+    mounts::remove(pool, store, cmd).await
 }
 
 pub async fn open_reader_session(
@@ -256,7 +223,7 @@ pub async fn open_reader_session(
 
 pub async fn read_site(
     pool: &chassis::PgPool,
-    store: &impl DeliveryStore,
+    store: &(impl DeliveryStore + mounts::MountRows),
     subject: access::Subject,
     hostname: &str,
 ) -> Result<ReaderSite, DeliveryError> {
@@ -280,7 +247,7 @@ pub async fn read_site(
 
 pub async fn read_page(
     pool: &chassis::PgPool,
-    store: &impl DeliveryStore,
+    store: &(impl DeliveryStore + mounts::MountRows),
     bytes: &impl PageBytes,
     subject: access::Subject,
     hostname: &str,
@@ -303,64 +270,43 @@ pub async fn read_page(
 
 pub(crate) struct CurrentPages {
     pub release_id: Option<Uuid>,
-    pub pages: Vec<ReleasedPage>,
+    pub releases: Vec<(Uuid, Vec<ReleasedPage>)>,
 }
 
 pub(crate) async fn current_pages(
     pool: &chassis::PgPool,
-    store: &impl DeliveryStore,
+    store: &(impl DeliveryStore + mounts::MountRows),
     subject: access::Subject,
     hostname: &str,
 ) -> Result<CurrentPages, DeliveryError> {
-    let (_site, release_id, pages) = load_published(pool, store, subject, hostname).await?;
-    Ok(CurrentPages { release_id, pages })
-}
-
-async fn published(
-    pool: &chassis::PgPool,
-    store: &impl DeliveryStore,
-    subject: access::Subject,
-    hostname: &str,
-) -> Result<(Site, Vec<ReleasedPage>), DeliveryError> {
-    let (site, _release_id, pages) = load_published(pool, store, subject, hostname).await?;
-    Ok((site, pages))
-}
-
-async fn load_published(
-    pool: &chassis::PgPool,
-    store: &impl DeliveryStore,
-    subject: access::Subject,
-    hostname: &str,
-) -> Result<(Site, Option<Uuid>, Vec<ReleasedPage>), DeliveryError> {
     let site = hosted(store, pool, hostname).await?;
     access::authorize_site(pool, subject, site.tenant_id, site.site_id)
         .await
         .map_err(access_err)?;
-    let mut tx = chassis::begin(pool, site.tenant_id).await.map_err(db)?;
-    let mount = store.find_mount(&mut tx, site.site_id).await?;
-    tx.commit().await.map_err(db)?;
-    let Some(mount) = mount else {
-        return Ok((site, None, Vec::new()));
+    let releases = mounts::indexed_releases(pool, store, site.tenant_id, site.site_id).await?;
+    let release_id = if releases.len() == 1 {
+        Some(releases[0].0)
+    } else {
+        None
     };
-    let current = release::current_release(pool, site.tenant_id, mount.space_id)
+    Ok(CurrentPages {
+        release_id,
+        releases,
+    })
+}
+
+async fn published(
+    pool: &chassis::PgPool,
+    store: &(impl DeliveryStore + mounts::MountRows),
+    subject: access::Subject,
+    hostname: &str,
+) -> Result<(Site, Vec<ReleasedPage>), DeliveryError> {
+    let site = hosted(store, pool, hostname).await?;
+    access::authorize_site(pool, subject, site.tenant_id, site.site_id)
         .await
-        .map_err(|err| DeliveryError::Database(err.to_string()))?;
-    let Some(release) = current else {
-        return Ok((site, None, Vec::new()));
-    };
-    let release_id = release.release_id;
-    let pages = release
-        .pages
-        .into_iter()
-        .map(|page| ReleasedPage {
-            path: page.path,
-            format: page.format,
-            revision: page.revision,
-            content_hash: page.content_hash,
-            trashed: page.trashed,
-        })
-        .collect();
-    Ok((site, Some(release_id), domain::visible(pages)))
+        .map_err(access_err)?;
+    let pages = mounts::pages_for_site(pool, store, site.tenant_id, site.site_id).await?;
+    Ok((site, pages))
 }
 
 async fn hosted(

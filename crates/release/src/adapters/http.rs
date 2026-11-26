@@ -40,14 +40,13 @@ pub fn routes() -> Router<chassis::PgPool> {
         )
 }
 
-pub fn openapi_json() -> String {
+pub(super) fn openapi() -> utoipa::openapi::OpenApi {
     let mut spec = ApiDoc::openapi();
-    spec.info.license = None;
-    let mut json = spec.to_pretty_json().expect("openapi json");
-    if !json.ends_with('\n') {
-        json.push('\n');
-    }
-    json
+    spec.info.description = Some(
+        "Build an immutable release, promote it, roll it back, or discard it. Import a bundle into a synced space and export a space as that same bundle."
+            .into(),
+    );
+    spec
 }
 
 #[derive(OpenApi)]
@@ -495,7 +494,7 @@ async fn addressed(
     })
 }
 
-async fn prepare(
+pub(super) async fn prepare(
     pool: &chassis::PgPool,
     headers: &HeaderMap,
     tenant: &str,
@@ -658,7 +657,7 @@ async fn caller(
     Ok((tenant_id, user_id))
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Result<String, Response> {
+pub(super) fn idempotency_key(headers: &HeaderMap) -> Result<String, Response> {
     let Some(value) = headers.get("idempotency-key") else {
         return Err(problem(
             StatusCode::BAD_REQUEST,
@@ -705,7 +704,7 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-fn parse_id(raw: &str, detail: &'static str) -> Result<Uuid, Response> {
+pub(super) fn parse_id(raw: &str, detail: &'static str) -> Result<Uuid, Response> {
     Uuid::parse_str(raw.trim())
         .map_err(|_| problem(StatusCode::BAD_REQUEST, "validation_error", detail))
 }
@@ -766,7 +765,7 @@ fn identity_failed(err: identity::SessionError) -> Response {
     }
 }
 
-fn failed(err: ReleaseError) -> Response {
+pub(super) fn failed(err: ReleaseError) -> Response {
     match err {
         ReleaseError::NotFound => {
             problem(StatusCode::NOT_FOUND, "not_found", "release was not found")
@@ -794,6 +793,24 @@ fn failed(err: ReleaseError) -> Response {
             "idempotency_fingerprint_mismatch",
             "idempotency key was already used with a different request",
         ),
+        ReleaseError::ImportRejected => problem(
+            StatusCode::CONFLICT,
+            "import_rejected",
+            "an authored space does not accept a bundle",
+        ),
+        ReleaseError::BundleIncomplete => problem(
+            StatusCode::BAD_REQUEST,
+            "bundle_incomplete",
+            "bundle content is not in object storage",
+        ),
+        ReleaseError::ObjectStore(message) => {
+            tracing::warn!(error = %message, "object store request failed");
+            problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "object_store_unavailable",
+                "object storage did not answer",
+            )
+        }
         ReleaseError::Database(message) => {
             tracing::warn!(error = %message, "release request failed");
             database_problem()
@@ -809,7 +826,7 @@ fn database_problem() -> Response {
     )
 }
 
-fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
+pub(super) fn problem(status: StatusCode, code: &'static str, detail: &'static str) -> Response {
     let body = Problem {
         r#type: "about:blank",
         title: status.canonical_reason().unwrap_or("Error"),

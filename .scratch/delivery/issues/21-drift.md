@@ -4,7 +4,7 @@
 
 **Blocked by:** 20
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] `synced` 空间在导入之后又保存页面，该空间被标成相对最近一次导入有漂移
 - [ ] 未确认漂移时，下一次导入被拒绝，当前 Release 和页面都保持原样
