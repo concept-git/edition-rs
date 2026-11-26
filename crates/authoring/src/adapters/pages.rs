@@ -1,0 +1,551 @@
+use axum::Extension;
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::Objects;
+use super::http::{
+    STORE, caller, database_problem, idempotency_key, load_granted, open_tenant, problem,
+};
+use crate::domain::{PageBody, PageFormat, PagePath, Revision};
+use crate::usecase::{
+    AuthoringError, CreatePage, DiscardPage, Page, ReadPage, RestorePage, SavePage,
+};
+
+const PAGE_HTTP_LIMIT: usize = PageBody::MAX_BYTES + 64 * 1024;
+
+pub(super) fn routes() -> Router<chassis::PgPool> {
+    Router::new()
+        .route("/tenants/{tenant}/spaces/{space}/pages", post(create_page))
+        .route(
+            "/tenants/{tenant}/spaces/{space}/pages/{page}",
+            get(read_page).put(save_page),
+        )
+        .route(
+            "/tenants/{tenant}/spaces/{space}/pages/{page}/discard",
+            post(discard_page),
+        )
+        .route(
+            "/tenants/{tenant}/spaces/{space}/pages/{page}/restore",
+            post(restore_page),
+        )
+        .layer(DefaultBodyLimit::max(PAGE_HTTP_LIMIT))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub(super) struct CreatePageBody {
+    path: String,
+    format: String,
+    body: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub(super) struct SavePageBody {
+    revision: i64,
+    format: String,
+    body: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct PageResponse {
+    page_id: Uuid,
+    tenant_id: Uuid,
+    space_id: Uuid,
+    path: String,
+    format: String,
+    revision: i64,
+    body: String,
+    content_hash: String,
+    trashed: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct PageProblem {
+    #[serde(rename = "type")]
+    r#type: &'static str,
+    title: &'static str,
+    status: u16,
+    detail: &'static str,
+    code: &'static str,
+    page: PageResponse,
+}
+
+#[utoipa::path(
+    post,
+    path = "/tenants/{tenant}/spaces/{space}/pages",
+    tag = "authoring",
+    params(
+        ("tenant" = Uuid, Path, description = "Tenant id"),
+        ("space" = Uuid, Path, description = "Space id"),
+        ("Authorization" = String, Header, description = "Bearer session of a member granted this space"),
+        ("Idempotency-Key" = String, Header, description = "Same key and same body returns the first page")
+    ),
+    request_body = CreatePageBody,
+    responses(
+        (status = 201, description = "Created page", body = PageResponse),
+        (status = 400, description = "Rejected input", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Missing or revoked bearer token", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Caller has no grant, is an operator, or the tenant is frozen", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Space was not found in this tenant", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Path is taken, or the key was used for a different body", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 413, description = "Body is larger than 2MiB", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 503, description = "Object storage is unavailable", body = crate::adapters::http::Problem, content_type = "application/problem+json")
+    )
+)]
+pub(super) async fn create_page(
+    State(pool): State<chassis::PgPool>,
+    Extension(objects): Extension<Objects>,
+    Path((tenant, space)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (tenant_id, _, space_id) = match granted(&pool, &headers, &tenant, &space).await {
+        Ok(ids) => ids,
+        Err(response) => return response,
+    };
+    let key = match idempotency_key(&headers) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if let Err(response) = open_tenant(&pool, tenant_id).await {
+        return response;
+    }
+    let parsed: CreatePageBody = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                "request body is invalid",
+            );
+        }
+    };
+    let path = match PagePath::parse(&parsed.path) {
+        Ok(path) => path,
+        Err(detail) => return problem(StatusCode::BAD_REQUEST, "validation_error", detail),
+    };
+    let format = match PageFormat::parse(&parsed.format) {
+        Ok(format) => format,
+        Err(detail) => return problem(StatusCode::BAD_REQUEST, "validation_error", detail),
+    };
+    let page_body = match page_body(&parsed.body) {
+        Ok(page_body) => page_body,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_store(&objects).await {
+        return response;
+    }
+    match create_page_usecase(
+        &pool,
+        &objects,
+        CreatePage {
+            idempotency_key: key,
+            tenant_id,
+            space_id,
+            path,
+            format,
+            body: page_body,
+        },
+    )
+    .await
+    {
+        Ok(page) => (StatusCode::CREATED, Json(page_response(page))).into_response(),
+        Err(err) => page_failed(err),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/tenants/{tenant}/spaces/{space}/pages/{page}",
+    tag = "authoring",
+    params(
+        ("tenant" = Uuid, Path, description = "Tenant id"),
+        ("space" = Uuid, Path, description = "Space id"),
+        ("page" = Uuid, Path, description = "Page id"),
+        ("Authorization" = String, Header, description = "Bearer session of a member granted this space")
+    ),
+    responses(
+        (status = 200, description = "Page", body = PageResponse),
+        (status = 401, description = "Missing or revoked bearer token", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Caller has no grant, or is an operator", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Page was not found in this space", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 503, description = "Object storage is unavailable", body = crate::adapters::http::Problem, content_type = "application/problem+json")
+    )
+)]
+pub(super) async fn read_page(
+    State(pool): State<chassis::PgPool>,
+    Extension(objects): Extension<Objects>,
+    Path((tenant, space, page)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let (tenant_id, _, space_id, page_id) =
+        match addressed(&pool, &headers, &tenant, &space, &page, false).await {
+            Ok(ids) => ids,
+            Err(response) => return response,
+        };
+    if let Err(response) = require_store(&objects).await {
+        return response;
+    }
+    match crate::usecase::read_page(
+        &pool,
+        &STORE,
+        &objects,
+        ReadPage {
+            tenant_id,
+            space_id,
+            page_id,
+        },
+    )
+    .await
+    {
+        Ok(page) => Json(page_response(page)).into_response(),
+        Err(err) => page_failed(err),
+    }
+}
+
+#[utoipa::path(
+    put,
+    path = "/tenants/{tenant}/spaces/{space}/pages/{page}",
+    tag = "authoring",
+    params(
+        ("tenant" = Uuid, Path, description = "Tenant id"),
+        ("space" = Uuid, Path, description = "Space id"),
+        ("page" = Uuid, Path, description = "Page id"),
+        ("Authorization" = String, Header, description = "Bearer session of a member granted this space"),
+        ("Idempotency-Key" = String, Header, description = "Same key and same body returns the first save")
+    ),
+    request_body = SavePageBody,
+    responses(
+        (status = 200, description = "Saved page", body = PageResponse),
+        (status = 400, description = "Rejected input", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 401, description = "Missing or revoked bearer token", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Caller has no grant, is an operator, or the tenant is frozen", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Page was not found in this space", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Stale revision returns the current page, the page is in the trash, or the key was used for a different body", body = PageProblem, content_type = "application/problem+json"),
+        (status = 413, description = "Body is larger than 2MiB", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 503, description = "Object storage is unavailable", body = crate::adapters::http::Problem, content_type = "application/problem+json")
+    )
+)]
+pub(super) async fn save_page(
+    State(pool): State<chassis::PgPool>,
+    Extension(objects): Extension<Objects>,
+    Path((tenant, space, page)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (tenant_id, _, space_id, page_id) =
+        match addressed(&pool, &headers, &tenant, &space, &page, true).await {
+            Ok(ids) => ids,
+            Err(response) => return response,
+        };
+    let key = match idempotency_key(&headers) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let parsed: SavePageBody = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                "request body is invalid",
+            );
+        }
+    };
+    let revision = match Revision::parse(parsed.revision) {
+        Ok(revision) => revision,
+        Err(detail) => return problem(StatusCode::BAD_REQUEST, "validation_error", detail),
+    };
+    let format = match PageFormat::parse(&parsed.format) {
+        Ok(format) => format,
+        Err(detail) => return problem(StatusCode::BAD_REQUEST, "validation_error", detail),
+    };
+    let page_body = match page_body(&parsed.body) {
+        Ok(page_body) => page_body,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_store(&objects).await {
+        return response;
+    }
+    match crate::usecase::save_page(
+        &pool,
+        &STORE,
+        &objects,
+        SavePage {
+            idempotency_key: key,
+            tenant_id,
+            space_id,
+            page_id,
+            revision,
+            format,
+            body: page_body,
+        },
+    )
+    .await
+    {
+        Ok(page) => Json(page_response(page)).into_response(),
+        Err(err) => page_failed(err),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/tenants/{tenant}/spaces/{space}/pages/{page}/discard",
+    tag = "authoring",
+    params(
+        ("tenant" = Uuid, Path, description = "Tenant id"),
+        ("space" = Uuid, Path, description = "Space id"),
+        ("page" = Uuid, Path, description = "Page id"),
+        ("Authorization" = String, Header, description = "Bearer session of a member granted this space"),
+        ("Idempotency-Key" = String, Header, description = "Same key returns the first discard")
+    ),
+    responses(
+        (status = 200, description = "Page is in the trash", body = PageResponse),
+        (status = 401, description = "Missing or revoked bearer token", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Caller has no grant, is an operator, or the tenant is frozen", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Page was not found in this space", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Key was used for a different request", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 503, description = "Object storage is unavailable", body = crate::adapters::http::Problem, content_type = "application/problem+json")
+    )
+)]
+pub(super) async fn discard_page(
+    State(pool): State<chassis::PgPool>,
+    Extension(objects): Extension<Objects>,
+    Path((tenant, space, page)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    life(&pool, &objects, &headers, &tenant, &space, &page, true).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/tenants/{tenant}/spaces/{space}/pages/{page}/restore",
+    tag = "authoring",
+    params(
+        ("tenant" = Uuid, Path, description = "Tenant id"),
+        ("space" = Uuid, Path, description = "Space id"),
+        ("page" = Uuid, Path, description = "Page id"),
+        ("Authorization" = String, Header, description = "Bearer session of a member granted this space"),
+        ("Idempotency-Key" = String, Header, description = "Same key returns the first restore")
+    ),
+    responses(
+        (status = 200, description = "Page is editable again", body = PageResponse),
+        (status = 401, description = "Missing or revoked bearer token", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Caller has no grant, is an operator, or the tenant is frozen", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 404, description = "Page was not found in this space", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 409, description = "Key was used for a different request", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 503, description = "Object storage is unavailable", body = crate::adapters::http::Problem, content_type = "application/problem+json")
+    )
+)]
+pub(super) async fn restore_page(
+    State(pool): State<chassis::PgPool>,
+    Extension(objects): Extension<Objects>,
+    Path((tenant, space, page)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    life(&pool, &objects, &headers, &tenant, &space, &page, false).await
+}
+
+async fn life(
+    pool: &chassis::PgPool,
+    objects: &Objects,
+    headers: &HeaderMap,
+    tenant: &str,
+    space: &str,
+    page: &str,
+    discard: bool,
+) -> Response {
+    let (tenant_id, _, space_id, page_id) =
+        match addressed(pool, headers, tenant, space, page, true).await {
+            Ok(ids) => ids,
+            Err(response) => return response,
+        };
+    let key = match idempotency_key(headers) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if let Err(response) = require_store(objects).await {
+        return response;
+    }
+    let result = if discard {
+        crate::usecase::discard_page(
+            pool,
+            &STORE,
+            objects,
+            DiscardPage {
+                idempotency_key: key,
+                tenant_id,
+                space_id,
+                page_id,
+            },
+        )
+        .await
+    } else {
+        crate::usecase::restore_page(
+            pool,
+            &STORE,
+            objects,
+            RestorePage {
+                idempotency_key: key,
+                tenant_id,
+                space_id,
+                page_id,
+            },
+        )
+        .await
+    };
+    match result {
+        Ok(page) => Json(page_response(page)).into_response(),
+        Err(err) => page_failed(err),
+    }
+}
+
+async fn create_page_usecase(
+    pool: &chassis::PgPool,
+    objects: &Objects,
+    cmd: CreatePage,
+) -> Result<Page, AuthoringError> {
+    crate::usecase::create_page(pool, &STORE, objects, cmd).await
+}
+
+async fn granted(
+    pool: &chassis::PgPool,
+    headers: &HeaderMap,
+    tenant: &str,
+    space: &str,
+) -> Result<(Uuid, Uuid, Uuid), Response> {
+    let (tenant_id, user_id) = caller(pool, headers, tenant).await?;
+    let space_id = parse_id(space, "space id must be a uuid")?;
+    load_granted(pool, tenant_id, user_id, space_id).await?;
+    Ok((tenant_id, user_id, space_id))
+}
+
+async fn addressed(
+    pool: &chassis::PgPool,
+    headers: &HeaderMap,
+    tenant: &str,
+    space: &str,
+    page: &str,
+    write: bool,
+) -> Result<(Uuid, Uuid, Uuid, Uuid), Response> {
+    let (tenant_id, user_id, space_id) = granted(pool, headers, tenant, space).await?;
+    if write {
+        open_tenant(pool, tenant_id).await?;
+    }
+    let page_id = parse_id(page, "page id must be a uuid")?;
+    Ok((tenant_id, user_id, space_id, page_id))
+}
+
+fn parse_id(raw: &str, detail: &'static str) -> Result<Uuid, Response> {
+    Uuid::parse_str(raw.trim())
+        .map_err(|_| problem(StatusCode::BAD_REQUEST, "validation_error", detail))
+}
+
+fn page_body(raw: &str) -> Result<PageBody, Response> {
+    match PageBody::parse(raw) {
+        Ok(body) => Ok(body),
+        Err("page body is larger than 2MiB") => Err(problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "body_too_large",
+            "page body is larger than 2MiB",
+        )),
+        Err(detail) => Err(problem(StatusCode::BAD_REQUEST, "validation_error", detail)),
+    }
+}
+
+async fn require_store(objects: &Objects) -> Result<(), Response> {
+    if objects.ready().await {
+        Ok(())
+    } else {
+        Err(problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "object_store_unavailable",
+            "object storage did not answer",
+        ))
+    }
+}
+
+fn page_response(page: Page) -> PageResponse {
+    PageResponse {
+        page_id: page.page_id,
+        tenant_id: page.tenant_id,
+        space_id: page.space_id,
+        path: page.path,
+        format: page.format,
+        revision: page.revision,
+        body: page.body,
+        content_hash: page.content_hash,
+        trashed: page.trashed,
+    }
+}
+
+pub(super) fn page_failed(err: AuthoringError) -> Response {
+    match err {
+        AuthoringError::NotFound => {
+            problem(StatusCode::NOT_FOUND, "not_found", "page was not found")
+        }
+        AuthoringError::IdempotencyMismatch => problem(
+            StatusCode::CONFLICT,
+            "idempotency_fingerprint_mismatch",
+            "idempotency key was already used with a different request",
+        ),
+        AuthoringError::RevisionConflict(page) => page_problem(
+            StatusCode::CONFLICT,
+            "revision_conflict",
+            "the page was changed by someone else",
+            page,
+        ),
+        AuthoringError::Trashed(page) => page_problem(
+            StatusCode::CONFLICT,
+            "page_trashed",
+            "the page is in the trash",
+            page,
+        ),
+        AuthoringError::PathTaken => problem(
+            StatusCode::CONFLICT,
+            "path_taken",
+            "a page already uses this path",
+        ),
+        AuthoringError::ObjectStore(message) => {
+            tracing::warn!(error = %message, "object store request failed");
+            problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "object_store_unavailable",
+                "object storage did not answer",
+            )
+        }
+        AuthoringError::Database(message) => {
+            tracing::warn!(error = %message, "authoring request failed");
+            database_problem()
+        }
+    }
+}
+
+fn page_problem(
+    status: StatusCode,
+    code: &'static str,
+    detail: &'static str,
+    page: Page,
+) -> Response {
+    let body = PageProblem {
+        r#type: "about:blank",
+        title: status.canonical_reason().unwrap_or("Error"),
+        status: status.as_u16(),
+        detail,
+        code,
+        page: page_response(page),
+    };
+    let mut response = (status, Json(body)).into_response();
+    response.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/problem+json"),
+    );
+    response
+}
