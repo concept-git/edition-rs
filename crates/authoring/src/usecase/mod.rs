@@ -4,6 +4,14 @@ use uuid::Uuid;
 
 use crate::domain::{SpaceKind, SpaceName};
 
+mod page;
+
+pub(crate) use page::StoredPage;
+pub use page::{
+    CreatePage, DiscardPage, Page, PageObjects, ReadPage, RestorePage, SavePage, create_page,
+    discard_page, read_page, restore_page, save_page,
+};
+
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
 pub const SPACE_CREATED: &str = "space.created";
@@ -12,6 +20,10 @@ pub const SPACE_CREATED: &str = "space.created";
 pub enum AuthoringError {
     NotFound,
     IdempotencyMismatch,
+    RevisionConflict(Page),
+    Trashed(Page),
+    PathTaken,
+    ObjectStore(String),
     Database(String),
 }
 
@@ -20,7 +32,10 @@ impl std::fmt::Display for AuthoringError {
         match self {
             Self::NotFound => f.write_str("not found"),
             Self::IdempotencyMismatch => f.write_str("idempotency fingerprint mismatch"),
-            Self::Database(message) => f.write_str(message),
+            Self::RevisionConflict(_) => f.write_str("revision conflict"),
+            Self::Trashed(_) => f.write_str("page is in the trash"),
+            Self::PathTaken => f.write_str("page path is taken"),
+            Self::ObjectStore(message) | Self::Database(message) => f.write_str(message),
         }
     }
 }
@@ -74,6 +89,30 @@ pub trait AuthoringStore {
         space_id: Uuid,
         name: &str,
     ) -> Result<Option<Space>, AuthoringError>;
+
+    async fn insert_page(&self, tx: &mut Tx, page: &StoredPage) -> Result<(), AuthoringError>;
+
+    async fn insert_revision(&self, tx: &mut Tx, page: &StoredPage) -> Result<(), AuthoringError>;
+
+    async fn lock_page(
+        &self,
+        tx: &mut Tx,
+        page_id: Uuid,
+    ) -> Result<Option<StoredPage>, AuthoringError>;
+
+    async fn update_page(
+        &self,
+        tx: &mut Tx,
+        page: &StoredPage,
+        expected_revision: i64,
+    ) -> Result<bool, AuthoringError>;
+
+    async fn set_trashed(
+        &self,
+        tx: &mut Tx,
+        page_id: Uuid,
+        trashed: bool,
+    ) -> Result<Option<StoredPage>, AuthoringError>;
 }
 
 pub async fn create_space(
@@ -194,17 +233,17 @@ async fn cached(
     }
 }
 
-fn sha256(bytes: &[u8]) -> [u8; 32] {
+pub(super) fn sha256(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hasher.finalize().into()
 }
 
-fn db(err: impl ToString) -> AuthoringError {
+pub(super) fn db(err: impl ToString) -> AuthoringError {
     AuthoringError::Database(err.to_string())
 }
 
-fn idem(err: chassis::IdempotencyError) -> AuthoringError {
+pub(super) fn idem(err: chassis::IdempotencyError) -> AuthoringError {
     match err {
         chassis::IdempotencyError::FingerprintMismatch => AuthoringError::IdempotencyMismatch,
         chassis::IdempotencyError::Database(err) => db(err),

@@ -20,6 +20,8 @@ pub async fn migrate(pool: &chassis::PgPool) -> Result<(), sqlx::migrate::Migrat
     crate::adapters::migrate(pool).await
 }
 
+pub use crate::adapters::Objects;
+
 #[cfg(test)]
 mod tests {
     #[test]
