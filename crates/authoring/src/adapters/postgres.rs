@@ -1,6 +1,6 @@
 use uuid::Uuid;
 
-use crate::usecase::{AuthoringError, AuthoringStore, Space, StoredPage, Tx};
+use crate::usecase::{AuthoringError, AuthoringStore, Space, StoredPage, StoredRevision, Tx};
 
 #[derive(Clone, Copy)]
 pub struct PgStore;
@@ -200,9 +200,56 @@ impl AuthoringStore for PgStore {
         .map_err(db)?;
         Ok(row.map(page_from_row))
     }
+
+    async fn list_revisions(
+        &self,
+        tx: &mut Tx,
+        page_id: Uuid,
+    ) -> Result<Vec<StoredRevision>, AuthoringError> {
+        let rows: Vec<RevisionRow> = sqlx::query_as(
+            "SELECT revision, format, content_hash
+             FROM authoring.revisions
+             WHERE page_id = $1
+             ORDER BY revision ASC",
+        )
+        .bind(page_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(rows.into_iter().map(revision_from_row).collect())
+    }
+
+    async fn find_revision(
+        &self,
+        tx: &mut Tx,
+        page_id: Uuid,
+        revision: i64,
+    ) -> Result<Option<StoredRevision>, AuthoringError> {
+        let row: Option<RevisionRow> = sqlx::query_as(
+            "SELECT revision, format, content_hash
+             FROM authoring.revisions
+             WHERE page_id = $1 AND revision = $2",
+        )
+        .bind(page_id)
+        .bind(revision)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(row.map(revision_from_row))
+    }
 }
 
 type PageRow = (Uuid, Uuid, Uuid, String, String, i64, String, bool);
+
+type RevisionRow = (i64, String, String);
+
+fn revision_from_row(row: RevisionRow) -> StoredRevision {
+    StoredRevision {
+        revision: row.0,
+        format: row.1,
+        content_hash: row.2,
+    }
+}
 
 fn page_from_row(row: PageRow) -> StoredPage {
     StoredPage {

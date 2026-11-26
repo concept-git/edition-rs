@@ -317,7 +317,7 @@ async fn set_life(
     Ok(page)
 }
 
-async fn reject(objects: &impl PageObjects, stored: &StoredPage) -> AuthoringError {
+pub(super) async fn reject(objects: &impl PageObjects, stored: &StoredPage) -> AuthoringError {
     match hydrate(objects, stored).await {
         Ok(page) if stored.trashed => AuthoringError::Trashed(page),
         Ok(page) => AuthoringError::RevisionConflict(page),
@@ -331,7 +331,7 @@ async fn hydrate(objects: &impl PageObjects, stored: &StoredPage) -> Result<Page
     Ok(assemble(stored, &body))
 }
 
-fn assemble(stored: &StoredPage, body: &str) -> Page {
+pub(super) fn assemble(stored: &StoredPage, body: &str) -> Page {
     Page {
         page_id: stored.page_id,
         tenant_id: stored.tenant_id,
@@ -345,7 +345,7 @@ fn assemble(stored: &StoredPage, body: &str) -> Page {
     }
 }
 
-async fn enqueue(tx: &mut Tx, stored: &StoredPage) -> Result<(), AuthoringError> {
+pub(super) async fn enqueue(tx: &mut Tx, stored: &StoredPage) -> Result<(), AuthoringError> {
     let fact = PageSaved {
         tenant_id: stored.tenant_id,
         space_id: stored.space_id,
@@ -362,7 +362,7 @@ async fn enqueue(tx: &mut Tx, stored: &StoredPage) -> Result<(), AuthoringError>
     Ok(())
 }
 
-async fn remember(
+pub(super) async fn remember(
     tx: &mut Tx,
     key: &str,
     fingerprint: &[u8],
@@ -375,7 +375,7 @@ async fn remember(
     Ok(())
 }
 
-async fn cached(
+pub(super) async fn cached(
     tx: &mut Tx,
     key: &str,
     fingerprint: &[u8],
