@@ -145,6 +145,25 @@ pub async fn remove(
     Ok(())
 }
 
+pub async fn indexed_releases(
+    pool: &chassis::PgPool,
+    store: &impl MountRows,
+    tenant_id: Uuid,
+    site_id: Uuid,
+) -> Result<Vec<(Uuid, Vec<ReleasedPage>)>, DeliveryError> {
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    let mounts = store.list_mounts(&mut tx, site_id).await?;
+    tx.commit().await.map_err(db)?;
+    let mut releases = Vec::new();
+    for mount in mounts {
+        let release = space_release(pool, tenant_id, mount.space_id).await?;
+        if let Some(release_id) = release.release_id {
+            releases.push((release_id, release.pages));
+        }
+    }
+    Ok(releases)
+}
+
 pub async fn pages_for_site(
     pool: &chassis::PgPool,
     store: &(impl super::DeliveryStore + MountRows + super::project::ProjectionStore),
@@ -179,29 +198,48 @@ async fn paths_of(
     Ok(paths)
 }
 
+struct SpaceRelease {
+    release_id: Option<Uuid>,
+    pages: Vec<ReleasedPage>,
+}
+
 async fn current_pages(
     pool: &chassis::PgPool,
     tenant_id: Uuid,
     space_id: Uuid,
 ) -> Result<Vec<ReleasedPage>, DeliveryError> {
+    Ok(space_release(pool, tenant_id, space_id).await?.pages)
+}
+
+async fn space_release(
+    pool: &chassis::PgPool,
+    tenant_id: Uuid,
+    space_id: Uuid,
+) -> Result<SpaceRelease, DeliveryError> {
     let current = release::current_release(pool, tenant_id, space_id)
         .await
         .map_err(|err| DeliveryError::Database(err.to_string()))?;
-    Ok(current
-        .map(|release| {
-            release
-                .pages
-                .into_iter()
-                .map(|page| ReleasedPage {
-                    path: page.path,
-                    format: page.format,
-                    revision: page.revision,
-                    content_hash: page.content_hash,
-                    trashed: page.trashed,
-                })
-                .collect()
+    let Some(release) = current else {
+        return Ok(SpaceRelease {
+            release_id: None,
+            pages: Vec::new(),
+        });
+    };
+    let pages = release
+        .pages
+        .into_iter()
+        .map(|page| ReleasedPage {
+            path: page.path,
+            format: page.format,
+            revision: page.revision,
+            content_hash: page.content_hash,
+            trashed: page.trashed,
         })
-        .unwrap_or_default())
+        .collect();
+    Ok(SpaceRelease {
+        release_id: Some(release.release_id),
+        pages,
+    })
 }
 
 fn member(tenant_id: Uuid, user_id: Uuid) -> access::Subject {

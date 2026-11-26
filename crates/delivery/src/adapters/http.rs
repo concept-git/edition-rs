@@ -29,10 +29,12 @@ pub fn routes() -> Router<chassis::PgPool> {
         .route("/auth/session", post(open_session))
         .route("/api/content/site", get(read_site))
         .route("/api/content/pages/{*path}", get(read_page))
+        .merge(super::search_http::routes())
 }
 
 pub fn openapi_json() -> String {
     let mut spec = ApiDoc::openapi();
+    spec.merge(super::search_http::openapi());
     spec.info.license = None;
     let mut json = spec.to_pretty_json().expect("openapi json");
     if !json.ends_with('\n') {
@@ -467,7 +469,7 @@ pub(super) async fn manager(
     Ok((tenant_id, user_id))
 }
 
-async fn reader(
+pub(crate) async fn reader(
     pool: &chassis::PgPool,
     headers: &HeaderMap,
 ) -> Result<(access::Subject, String), Response> {
@@ -737,6 +739,14 @@ pub(super) fn failed(err: DeliveryError, missing: &'static str) -> Response {
         DeliveryError::Database(message) => {
             tracing::warn!(error = %message, "delivery request failed");
             database_problem()
+        }
+        DeliveryError::Search(message) => {
+            tracing::warn!(error = %message, "search request failed");
+            problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "search_unavailable",
+                "search did not answer",
+            )
         }
     }
 }

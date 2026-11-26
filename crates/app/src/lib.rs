@@ -54,11 +54,19 @@ pub async fn boot(pool: &chassis::PgPool) -> Result<(), BootError> {
 pub fn router(pool: chassis::PgPool) -> Router {
     let dir = object_dir();
     let _ = std::fs::create_dir_all(&dir);
-    router_with(pool, &dir)
+    router_with(pool, &dir, delivery::Search::open_default())
 }
 
 pub fn router_with_object_dir(pool: chassis::PgPool, object_dir: &Path) -> Router {
-    router_with(pool, object_dir)
+    router_with(pool, object_dir, delivery::Search::open_default())
+}
+
+pub fn router_with_object_dir_and_search(
+    pool: chassis::PgPool,
+    object_dir: &Path,
+    search_url: &str,
+) -> Router {
+    router_with(pool, object_dir, delivery::Search::open(search_url))
 }
 
 fn object_dir() -> PathBuf {
@@ -67,7 +75,7 @@ fn object_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("edition-rs-objects"))
 }
 
-fn router_with(pool: chassis::PgPool, object_dir: &Path) -> Router {
+fn router_with(pool: chassis::PgPool, object_dir: &Path, search: delivery::Search) -> Router {
     let objects = authoring::Objects::open(object_dir);
     let bundles = release::BundleObjects::open(object_dir);
     let after = release::AfterCurrentHook::new(delivery::ProjectCurrent);
@@ -82,6 +90,7 @@ fn router_with(pool: chassis::PgPool, object_dir: &Path) -> Router {
         .merge(audit::routes())
         .layer(Extension(bundles))
         .layer(Extension(objects))
+        .layer(Extension(search))
         .layer(Extension(follow))
         .layer(Extension(after))
         .with_state(pool)
@@ -90,6 +99,7 @@ fn router_with(pool: chassis::PgPool, object_dir: &Path) -> Router {
 async fn health(
     State(pool): State<chassis::PgPool>,
     Extension(objects): Extension<authoring::Objects>,
+    Extension(search): Extension<delivery::Search>,
 ) -> Response {
     if let Err(err) = chassis::postgres_answers(&pool).await {
         tracing::warn!(error = %err, "postgres health check failed");
@@ -105,6 +115,14 @@ async fn health(
             StatusCode::SERVICE_UNAVAILABLE,
             "object_store_unavailable",
             "object storage did not answer",
+        );
+    }
+    if !search.ready().await {
+        tracing::warn!("search health check failed");
+        return problem(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "search_unavailable",
+            "search did not answer",
         );
     }
     (StatusCode::OK, Json(HealthBody { status: "ok" })).into_response()
