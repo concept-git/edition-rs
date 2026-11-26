@@ -1,9 +1,10 @@
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::domain::{FailureCount, Role, TenantAccess};
 use crate::usecase::{
-    Account, Credentials, IdentityStore, NewSession, NewUser, SessionError, SessionRecord,
-    TenantState, Tx,
+    Account, Credentials, IdentityStore, InvitationRecord, InviteError, InviteStore, LockedUser,
+    MemberView, NewInvitation, NewSession, NewUser, SessionError, SessionRecord, TenantState, Tx,
 };
 
 #[derive(Clone, Copy)]
@@ -357,4 +358,219 @@ async fn tenant(
 
 fn db(err: sqlx::Error) -> SessionError {
     SessionError::Database(err.to_string())
+}
+
+impl InviteStore for PgStore {
+    async fn lock_scope(&self, tx: &mut Tx, scope: &str) -> Result<(), InviteError> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 2))")
+            .bind(scope)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(invite_db)?;
+        Ok(())
+    }
+
+    async fn insert_team(
+        &self,
+        tx: &mut Tx,
+        team_id: Uuid,
+        tenant_id: Uuid,
+        name: &str,
+    ) -> Result<(), InviteError> {
+        sqlx::query("INSERT INTO identity.teams (team_id, tenant_id, name) VALUES ($1, $2, $3)")
+            .bind(team_id)
+            .bind(tenant_id)
+            .bind(name)
+            .execute(&mut **tx)
+            .await
+            .map_err(team_write)?;
+        Ok(())
+    }
+
+    async fn team_exists(&self, tx: &mut Tx, team_id: Uuid) -> Result<bool, InviteError> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM identity.teams WHERE team_id = $1)")
+            .bind(team_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(invite_db)
+    }
+
+    async fn insert_invitation(
+        &self,
+        tx: &mut Tx,
+        invitation: NewInvitation<'_>,
+    ) -> Result<String, InviteError> {
+        let expires: time::OffsetDateTime = sqlx::query_scalar(
+            "INSERT INTO identity.invitations
+                (invitation_id, tenant_id, team_id, email, token_hash, expires_at)
+             VALUES ($1, $2, $3, $4, $5, clock_timestamp() + interval '7 days')
+             RETURNING expires_at",
+        )
+        .bind(invitation.invitation_id)
+        .bind(invitation.tenant_id)
+        .bind(invitation.team_id)
+        .bind(invitation.email)
+        .bind(invitation.token_hash)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(invite_db)?;
+        expires
+            .format(&Rfc3339)
+            .map_err(|err| InviteError::Database(err.to_string()))
+    }
+
+    async fn find_invitation(
+        &self,
+        tx: &mut Tx,
+        token_hash: &[u8],
+    ) -> Result<Option<InvitationRecord>, InviteError> {
+        let row: Option<(Uuid, Uuid, String, bool, bool)> = sqlx::query_as(
+            "SELECT invitation_id, team_id, email,
+                    accepted_at IS NOT NULL,
+                    expires_at <= clock_timestamp()
+             FROM identity.invitations
+             WHERE token_hash = $1",
+        )
+        .bind(token_hash)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(invite_db)?;
+        Ok(row.map(
+            |(invitation_id, team_id, email, accepted, expired)| InvitationRecord {
+                invitation_id,
+                team_id,
+                email,
+                accepted,
+                expired,
+            },
+        ))
+    }
+
+    async fn mark_accepted(&self, tx: &mut Tx, invitation_id: Uuid) -> Result<bool, InviteError> {
+        let result = sqlx::query(
+            "UPDATE identity.invitations
+             SET accepted_at = clock_timestamp()
+             WHERE invitation_id = $1
+               AND accepted_at IS NULL
+               AND expires_at > clock_timestamp()",
+        )
+        .bind(invitation_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(invite_db)?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn insert_membership(
+        &self,
+        tx: &mut Tx,
+        tenant_id: Uuid,
+        team_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(), InviteError> {
+        sqlx::query(
+            "INSERT INTO identity.memberships (tenant_id, team_id, user_id)
+             VALUES ($1, $2, $3)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant_id)
+        .bind(team_id)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(invite_db)?;
+        Ok(())
+    }
+
+    async fn list_members(
+        &self,
+        tx: &mut Tx,
+        team_id: Uuid,
+    ) -> Result<Vec<MemberView>, InviteError> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT u.user_id, u.email
+             FROM identity.memberships m
+             JOIN identity.users u ON u.user_id = m.user_id
+             WHERE m.team_id = $1
+             ORDER BY u.email",
+        )
+        .bind(team_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(invite_db)?;
+        Ok(rows
+            .into_iter()
+            .map(|(user_id, email)| MemberView { user_id, email })
+            .collect())
+    }
+
+    async fn lock_users(&self, tx: &mut Tx, user_id: Uuid) -> Result<Vec<LockedUser>, InviteError> {
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT user_id, role
+             FROM identity.users
+             WHERE role = 'owner' OR user_id = $1
+             FOR UPDATE",
+        )
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(invite_db)?;
+        rows.into_iter()
+            .map(|(user_id, role)| {
+                let role = Role::parse(&role)
+                    .ok_or_else(|| InviteError::Database(format!("unknown role {role}")))?;
+                Ok(LockedUser { user_id, role })
+            })
+            .collect()
+    }
+
+    async fn set_role(&self, tx: &mut Tx, user_id: Uuid, role: Role) -> Result<(), InviteError> {
+        let result = sqlx::query("UPDATE identity.users SET role = $2 WHERE user_id = $1")
+            .bind(user_id)
+            .bind(role.as_str())
+            .execute(&mut **tx)
+            .await
+            .map_err(invite_db)?;
+        if result.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(InviteError::UserNotFound)
+        }
+    }
+
+    async fn delete_user(&self, tx: &mut Tx, user_id: Uuid) -> Result<(), InviteError> {
+        sqlx::query("DELETE FROM identity.sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(invite_db)?;
+        sqlx::query("DELETE FROM identity.memberships WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(invite_db)?;
+        let result = sqlx::query("DELETE FROM identity.users WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(invite_db)?;
+        if result.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(InviteError::UserNotFound)
+        }
+    }
+}
+
+fn invite_db(err: sqlx::Error) -> InviteError {
+    InviteError::Database(err.to_string())
+}
+
+fn team_write(err: sqlx::Error) -> InviteError {
+    if let sqlx::Error::Database(db) = &err {
+        if db.code().as_deref() == Some("23505") {
+            return InviteError::TeamNameTaken;
+        }
+    }
+    InviteError::Database(err.to_string())
 }

@@ -1,4 +1,4 @@
-//! Tenant, user, password, and session.
+//! Tenant, user, password, session, team, and invitation.
 
 mod adapters;
 mod api;

@@ -9,10 +9,12 @@ axum = "0.8"
 base64 = "0.22"
 chassis = { path = "../chassis" }
 getrandom = "0.2"
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1-rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "migrate"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "migrate", "time"] }
+time = { version = "0.3", features = ["formatting"] }
 tracing = "0.1"
 utoipa = { version = "5", features = ["uuid", "axum_extras"] }
 uuid = { version = "1", features = ["v7", "serde"] }
