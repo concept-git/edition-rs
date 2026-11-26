@@ -51,7 +51,7 @@ pub(super) struct RestrictionResponse {
         (status = 200, description = "Members who keep read access, still inside the space grant", body = RestrictionResponse),
         (status = 400, description = "Rejected input", body = super::http::Problem, content_type = "application/problem+json"),
         (status = 401, description = "Missing or revoked bearer token", body = super::http::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "Caller has no grant on this space", body = super::http::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Caller has no grant on this space, or the token lacks the identity scope", body = super::http::Problem, content_type = "application/problem+json"),
         (status = 404, description = "A named member was not found in the tenant", body = super::http::Problem, content_type = "application/problem+json"),
         (status = 409, description = "Key already used for a different body", body = super::http::Problem, content_type = "application/problem+json")
     )
@@ -122,7 +122,7 @@ pub(super) async fn restrict_page(
         (status = 200, description = "Space grant covers the page again", body = RestrictionResponse),
         (status = 400, description = "Rejected input", body = super::http::Problem, content_type = "application/problem+json"),
         (status = 401, description = "Missing or revoked bearer token", body = super::http::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "Caller has no grant on this space", body = super::http::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Caller has no grant on this space, or the token lacks the identity scope", body = super::http::Problem, content_type = "application/problem+json"),
         (status = 409, description = "Key already used for a different body", body = super::http::Problem, content_type = "application/problem+json")
     )
 )]
@@ -190,6 +190,16 @@ async fn writer(
             "the caller is not allowed to use this space",
         ));
     };
+    if !principal
+        .credential
+        .allows(identity::CommandScope::Identity)
+    {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "this token cannot call identity commands",
+        ));
+    }
     if let Err(err) = identity::require_open_tenant(pool, tenant_id).await {
         return Err(identity_failed(err));
     }
