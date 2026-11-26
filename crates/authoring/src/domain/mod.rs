@@ -1,3 +1,5 @@
+pub mod grouping;
+
 pub struct SpaceName(String);
 
 impl SpaceName {

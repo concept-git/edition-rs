@@ -4,6 +4,7 @@ use uuid::Uuid;
 
 use crate::domain::{SpaceKind, SpaceName};
 
+pub(crate) mod grouping;
 mod page;
 
 pub(crate) use page::StoredPage;

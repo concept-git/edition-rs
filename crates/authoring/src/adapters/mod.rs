@@ -1,3 +1,4 @@
+mod grouping;
 mod http;
 mod objects;
 mod pages;
