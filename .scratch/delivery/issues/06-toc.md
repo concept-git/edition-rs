@@ -4,7 +4,7 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 可以把已有页面放入空间目录，并读回同一棵树
 - [ ] 第 7 层接受，第 8 层拒绝，已有的树保持不变

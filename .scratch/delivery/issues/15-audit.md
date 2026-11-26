@@ -4,7 +4,7 @@
 
 **Blocked by:** 05, 12
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 页面保存成功后，该租户的审计查询能看到这件已提交的事实
 - [ ] 事务回滚的保存不会留下审计事实

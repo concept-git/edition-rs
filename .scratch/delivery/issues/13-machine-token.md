@@ -4,7 +4,7 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 成员可以发行机器令牌，范围是 `identity`、`content`、`release`、`delivery`、`audit` 的一个子集
 - [ ] 带 `content` 范围、并且拥有空间授权的令牌可以保存页面

@@ -4,7 +4,7 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 列出一个页面的历史修订
 - [ ] 取回某一历史修订后，当前正文等于那一次的正文，修订号比取回前更大

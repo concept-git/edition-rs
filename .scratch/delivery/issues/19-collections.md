@@ -4,7 +4,7 @@
 
 **Blocked by:** 05
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 可以创建标签，并把标签加到同一租户的页面上，也能取下
 - [ ] 可以创建分组，把页面放进分组，并读回成员
