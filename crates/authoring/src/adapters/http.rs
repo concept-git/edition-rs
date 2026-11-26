@@ -27,11 +27,13 @@ pub fn routes() -> Router<chassis::PgPool> {
         .merge(super::pages::routes())
         .merge(super::revisions::routes())
         .merge(super::toc::routes())
+        .merge(super::grouping::routes())
 }
 
 pub fn openapi_json() -> String {
     let mut spec = ApiDoc::openapi();
     spec.merge(super::toc::openapi());
+    spec.merge(super::grouping::openapi());
     spec.info.license = None;
     let mut json = spec.to_pretty_json().expect("openapi json");
     if !json.ends_with('\n') {
