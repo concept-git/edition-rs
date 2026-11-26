@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::Extension;
 use axum::extract::State;
@@ -52,14 +52,24 @@ pub async fn boot(pool: &chassis::PgPool) -> Result<(), BootError> {
 }
 
 pub fn router(pool: chassis::PgPool) -> Router {
-    router_with(pool, authoring::Objects::open_default())
+    let dir = object_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    router_with(pool, &dir)
 }
 
 pub fn router_with_object_dir(pool: chassis::PgPool, object_dir: &Path) -> Router {
-    router_with(pool, authoring::Objects::open(object_dir))
+    router_with(pool, object_dir)
 }
 
-fn router_with(pool: chassis::PgPool, objects: authoring::Objects) -> Router {
+fn object_dir() -> PathBuf {
+    std::env::var_os("OBJECT_STORE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("edition-rs-objects"))
+}
+
+fn router_with(pool: chassis::PgPool, object_dir: &Path) -> Router {
+    let objects = authoring::Objects::open(object_dir);
+    let bundles = release::BundleObjects::open(object_dir);
     let after = release::AfterCurrentHook::new(delivery::ProjectCurrent);
     let follow = authoring::PageSaveHook::new(release::AuthoredFollow::new(after.clone()));
     Router::new()
@@ -70,6 +80,7 @@ fn router_with(pool: chassis::PgPool, objects: authoring::Objects) -> Router {
         .merge(release::routes())
         .merge(delivery::routes())
         .merge(audit::routes())
+        .layer(Extension(bundles))
         .layer(Extension(objects))
         .layer(Extension(follow))
         .layer(Extension(after))

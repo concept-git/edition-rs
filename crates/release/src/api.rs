@@ -4,6 +4,7 @@ use std::pin::Pin;
 use axum::Router;
 use uuid::Uuid;
 
+pub use crate::adapters::BundleObjects;
 pub use crate::after::{AfterCurrent, AfterCurrentError, AfterCurrentHook};
 
 pub struct Release;
