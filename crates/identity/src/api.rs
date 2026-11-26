@@ -12,7 +12,7 @@ pub fn routes() -> Router<chassis::PgPool> {
     crate::adapters::routes()
 }
 
-pub use crate::domain::PrincipalKind;
+pub use crate::domain::{CommandScope, Credential, PrincipalKind};
 pub use crate::usecase::{Principal, SessionError, USER_ERASED};
 
 pub async fn authenticate(pool: &chassis::PgPool, token: &str) -> Result<Principal, SessionError> {

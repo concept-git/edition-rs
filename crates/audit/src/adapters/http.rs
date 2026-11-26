@@ -320,6 +320,13 @@ async fn member(
             "the caller is not a member of this tenant",
         ));
     }
+    if !principal.credential.allows(identity::CommandScope::Audit) {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "this token cannot call audit commands",
+        ));
+    }
     if principal.user_id.is_none() {
         return Err(problem(
             StatusCode::UNAUTHORIZED,

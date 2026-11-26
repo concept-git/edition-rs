@@ -4,7 +4,8 @@ use uuid::Uuid;
 use crate::domain::{FailureCount, Role, TenantAccess};
 use crate::usecase::{
     Account, Credentials, IdentityStore, InvitationRecord, InviteError, InviteStore, LockedUser,
-    MemberView, NewInvitation, NewSession, NewUser, SessionError, SessionRecord, TenantState, Tx,
+    MachineTokenRecord, MemberView, NewInvitation, NewMachineToken, NewSession, NewUser,
+    SessionError, SessionRecord, TenantState, Tx,
 };
 
 #[derive(Clone, Copy)]
@@ -339,6 +340,74 @@ impl IdentityStore for PgStore {
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(found.is_some())
+    }
+
+    async fn insert_machine_token(
+        &self,
+        tx: &mut Tx,
+        token: &NewMachineToken<'_>,
+    ) -> Result<(), SessionError> {
+        sqlx::query(
+            "INSERT INTO identity.machine_tokens
+                (token_id, tenant_id, user_id, token_hash, scopes)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(token.token_id)
+        .bind(token.tenant_id)
+        .bind(token.user_id)
+        .bind(token.token_hash)
+        .bind(token.scopes)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn find_machine_token(
+        &self,
+        pool: &chassis::PgPool,
+        token_hash: &[u8],
+    ) -> Result<Option<MachineTokenRecord>, SessionError> {
+        let mut tx = pool.begin().await.map_err(db)?;
+        sqlx::query("SELECT set_config('app.token_hash', $1, true)")
+            .bind(hex_encode(token_hash))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        let row: Option<(Uuid, Uuid, Vec<String>)> = sqlx::query_as(
+            "SELECT tenant_id, user_id, scopes
+             FROM identity.machine_tokens
+             WHERE token_hash = $1 AND revoked_at IS NULL",
+        )
+        .bind(token_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row.map(|(tenant_id, user_id, scopes)| MachineTokenRecord {
+            tenant_id,
+            user_id,
+            scopes,
+        }))
+    }
+
+    async fn revoke_machine_token(
+        &self,
+        tx: &mut Tx,
+        user_id: Uuid,
+        token_id: Uuid,
+    ) -> Result<bool, SessionError> {
+        let result = sqlx::query(
+            "UPDATE identity.machine_tokens
+             SET revoked_at = clock_timestamp()
+             WHERE token_id = $1 AND user_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(token_id)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(result.rows_affected() == 1)
     }
 }
 

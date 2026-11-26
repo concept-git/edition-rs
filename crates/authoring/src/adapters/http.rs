@@ -25,10 +25,13 @@ pub fn routes() -> Router<chassis::PgPool> {
             get(read_space).patch(modify_space),
         )
         .merge(super::pages::routes())
+        .merge(super::revisions::routes())
+        .merge(super::toc::routes())
 }
 
 pub fn openapi_json() -> String {
     let mut spec = ApiDoc::openapi();
+    spec.merge(super::toc::openapi());
     spec.info.license = None;
     let mut json = spec.to_pretty_json().expect("openapi json");
     if !json.ends_with('\n') {
@@ -39,7 +42,11 @@ pub fn openapi_json() -> String {
 
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "Authoring", version = "0.1.0", description = "Create a space and save its pages."),
+    info(
+        title = "Authoring",
+        version = "0.1.0",
+        description = "Create a space, save its pages, restore a historical revision, and arrange its table of contents."
+    ),
     paths(
         create_space,
         read_space,
@@ -48,7 +55,9 @@ pub fn openapi_json() -> String {
         super::pages::read_page,
         super::pages::save_page,
         super::pages::discard_page,
-        super::pages::restore_page
+        super::pages::restore_page,
+        super::revisions::list_revisions,
+        super::revisions::restore_revision
     ),
     components(schemas(
         CreateSpaceBody,
@@ -58,9 +67,11 @@ pub fn openapi_json() -> String {
         super::pages::CreatePageBody,
         super::pages::SavePageBody,
         super::pages::PageResponse,
-        super::pages::PageProblem
+        super::pages::PageProblem,
+        super::revisions::RestoreRevisionBody,
+        super::revisions::RevisionResponse
     )),
-    tags((name = "authoring", description = "Spaces and pages"))
+    tags((name = "authoring", description = "Spaces, pages, revisions, and the table of contents"))
 )]
 struct ApiDoc;
 
@@ -313,6 +324,13 @@ pub(super) async fn caller(
             StatusCode::FORBIDDEN,
             "forbidden",
             "the caller is not allowed to use this space",
+        ));
+    }
+    if !principal.credential.allows(identity::CommandScope::Content) {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "this token cannot call content commands",
         ));
     }
     let Some(user_id) = principal.user_id else {

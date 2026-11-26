@@ -5,12 +5,21 @@ use uuid::Uuid;
 use crate::domain::{SpaceKind, SpaceName};
 
 mod page;
+mod revision;
 
 pub(crate) use page::StoredPage;
 pub use page::{
     CreatePage, DiscardPage, Page, PageObjects, ReadPage, RestorePage, SavePage, create_page,
     discard_page, read_page, restore_page, save_page,
 };
+pub(crate) use revision::StoredRevision;
+pub use revision::{
+    ListRevisions, PageRevision, RestoreRevision, list_revisions, restore_revision,
+};
+
+mod toc;
+
+pub use toc::{ReplaceToc, Toc, TocError, TocNode, TocRow, TocStore, read_toc, replace_toc};
 
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
@@ -23,6 +32,7 @@ pub enum AuthoringError {
     RevisionConflict(Page),
     Trashed(Page),
     PathTaken,
+    RevisionNotFound,
     ObjectStore(String),
     Database(String),
 }
@@ -35,6 +45,7 @@ impl std::fmt::Display for AuthoringError {
             Self::RevisionConflict(_) => f.write_str("revision conflict"),
             Self::Trashed(_) => f.write_str("page is in the trash"),
             Self::PathTaken => f.write_str("page path is taken"),
+            Self::RevisionNotFound => f.write_str("revision was not found"),
             Self::ObjectStore(message) | Self::Database(message) => f.write_str(message),
         }
     }
@@ -113,6 +124,19 @@ pub trait AuthoringStore {
         page_id: Uuid,
         trashed: bool,
     ) -> Result<Option<StoredPage>, AuthoringError>;
+
+    async fn list_revisions(
+        &self,
+        tx: &mut Tx,
+        page_id: Uuid,
+    ) -> Result<Vec<StoredRevision>, AuthoringError>;
+
+    async fn find_revision(
+        &self,
+        tx: &mut Tx,
+        page_id: Uuid,
+        revision: i64,
+    ) -> Result<Option<StoredRevision>, AuthoringError>;
 }
 
 pub async fn create_space(

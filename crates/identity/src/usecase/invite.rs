@@ -3,13 +3,15 @@ use uuid::Uuid;
 
 use super::{IdentityStore, SessionError, Tx};
 use crate::domain::{
-    Email, InvitationDenial, InvitationStatus, Password, Role, TeamName, owner_deletion_refused,
+    CommandScope, Email, InvitationDenial, InvitationStatus, Password, Role, TeamName,
+    owner_deletion_refused,
 };
 
 #[derive(Debug)]
 pub enum InviteError {
     Unauthenticated,
     Forbidden,
+    InsufficientScope,
     IdempotencyMismatch,
     TeamNotFound,
     InvitationNotFound,
@@ -29,6 +31,7 @@ impl std::fmt::Display for InviteError {
         match self {
             Self::Unauthenticated => f.write_str("unauthenticated"),
             Self::Forbidden => f.write_str("forbidden"),
+            Self::InsufficientScope => f.write_str("insufficient scope"),
             Self::IdempotencyMismatch => f.write_str("idempotency fingerprint mismatch"),
             Self::TeamNotFound => f.write_str("team was not found"),
             Self::InvitationNotFound => f.write_str("invitation was not found"),
@@ -526,18 +529,17 @@ async fn open_session(
     token: &str,
     tenant_id: Uuid,
 ) -> Result<(super::Account, Tx), InviteError> {
-    let Some(session) = super::live_session(pool, identities, token)
+    let principal = super::authenticate(pool, identities, token)
         .await
-        .map_err(session_err)?
-    else {
-        return Err(InviteError::Unauthenticated);
-    };
-    if session.tenant_id != tenant_id {
+        .map_err(session_err)?;
+    let (actor_tenant, user_id) =
+        super::require_scope(&principal, CommandScope::Identity).map_err(session_err)?;
+    if actor_tenant != tenant_id {
         return Err(InviteError::Forbidden);
     }
-    let mut tx = chassis::begin(pool, session.tenant_id).await.map_err(db)?;
+    let mut tx = chassis::begin(pool, actor_tenant).await.map_err(db)?;
     let Some(account) = identities
-        .find_account(&mut tx, session.user_id)
+        .find_account(&mut tx, user_id)
         .await
         .map_err(session_err)?
     else {
@@ -616,10 +618,12 @@ fn idem(err: chassis::IdempotencyError) -> InviteError {
 fn session_err(err: SessionError) -> InviteError {
     match err {
         SessionError::Unauthenticated => InviteError::Unauthenticated,
+        SessionError::InsufficientScope => InviteError::InsufficientScope,
         SessionError::IdempotencyMismatch => InviteError::IdempotencyMismatch,
         SessionError::Password => InviteError::Password,
         SessionError::Forbidden => InviteError::Forbidden,
-        SessionError::InvalidCredentials
+        SessionError::NotFound
+        | SessionError::InvalidCredentials
         | SessionError::AccountLocked
         | SessionError::TenantFrozen
         | SessionError::TenantNotFound
