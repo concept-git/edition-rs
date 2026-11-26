@@ -7,7 +7,14 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-const SUPERUSER: &str = "postgres://postgres:postgres@127.0.0.1:54329/edition";
+fn superuser() -> String {
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let host = database_url
+        .split_once('@')
+        .map(|(_, host)| host)
+        .expect("DATABASE_URL host");
+    format!("postgres://postgres:postgres@{host}")
+}
 
 fn uniq(label: &str) -> String {
     static N: AtomicU64 = AtomicU64::new(0);
@@ -64,7 +71,7 @@ async fn send(
 }
 
 async fn scalar(sql: &str, bind: &str) -> i64 {
-    let pool = chassis::connect(SUPERUSER).await.expect("superuser");
+    let pool = chassis::connect(&superuser()).await.expect("superuser");
     sqlx::query_scalar(sql)
         .bind(bind)
         .fetch_one(&pool)
@@ -147,7 +154,7 @@ async fn active_sessions(email: &str) -> i64 {
 }
 
 async fn failure_count(email: &str) -> i32 {
-    let pool = chassis::connect(SUPERUSER).await.expect("superuser");
+    let pool = chassis::connect(&superuser()).await.expect("superuser");
     sqlx::query_scalar("SELECT failed_attempts FROM identity.users WHERE email = $1")
         .bind(email)
         .fetch_one(&pool)
@@ -156,7 +163,7 @@ async fn failure_count(email: &str) -> i32 {
 }
 
 async fn frozen_stamp(name: &str) -> Option<String> {
-    let pool = chassis::connect(SUPERUSER).await.expect("superuser");
+    let pool = chassis::connect(&superuser()).await.expect("superuser");
     sqlx::query_scalar("SELECT frozen_at::text FROM identity.tenants WHERE name = $1")
         .bind(name)
         .fetch_one(&pool)
