@@ -2,7 +2,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::domain::{self, Hostname, ReleasedPage, Slug, Visibility};
+mod domain;
+
+pub(crate) use domain::{
+    AddDomain, DomainName, DomainStore, PromoteDomain, add_domain, promote_domain,
+};
+pub use domain::{CertificateCheck, DnsLookup};
+
+use crate::domain::{Hostname, ReleasedPage, Slug, Visibility};
 
 mod mounts;
 pub(crate) mod project;
@@ -28,6 +35,9 @@ pub enum DeliveryError {
     AccountLocked,
     TenantFrozen,
     IdempotencyMismatch,
+    DomainNotVerified,
+    HostnameTaken,
+    Unavailable(String),
     Database(String),
     ObjectStore(String),
     Search(String),
@@ -47,9 +57,12 @@ impl std::fmt::Display for DeliveryError {
             Self::AccountLocked => f.write_str("account locked"),
             Self::TenantFrozen => f.write_str("tenant frozen"),
             Self::IdempotencyMismatch => f.write_str("idempotency fingerprint mismatch"),
-            Self::Database(message) | Self::ObjectStore(message) | Self::Search(message) => {
-                f.write_str(message)
-            }
+            Self::DomainNotVerified => f.write_str("dns or the certificate has not passed"),
+            Self::HostnameTaken => f.write_str("hostname is already used"),
+            Self::Unavailable(message)
+            | Self::Database(message)
+            | Self::ObjectStore(message)
+            | Self::Search(message) => f.write_str(message),
         }
     }
 }
@@ -269,12 +282,13 @@ pub async fn read_page(
         recorded.extend(redirects.list(&mut tx, mount.space_id).await?);
     }
     tx.commit().await.map_err(db)?;
-    let Some(hit) = domain::redirect::resolve(&pages, &redirect::hops(&recorded), path) else {
+    let Some(hit) = crate::domain::redirect::resolve(&pages, &redirect::hops(&recorded), path)
+    else {
         return Err(DeliveryError::NotFound);
     };
     match hit {
-        domain::redirect::Hit::Moved { to_path } => Ok(Served::Moved { to_path }),
-        domain::redirect::Hit::Page { page, path } => {
+        crate::domain::redirect::Hit::Moved { to_path } => Ok(Served::Moved { to_path }),
+        crate::domain::redirect::Hit::Page { page, path } => {
             let raw = bytes.read(&page.content_hash).await?;
             let body = String::from_utf8(raw).map_err(|_| {
                 DeliveryError::ObjectStore("published page is not text".to_string())
@@ -335,7 +349,7 @@ async fn hosted(
     pool: &chassis::PgPool,
     hostname: &str,
 ) -> Result<Site, DeliveryError> {
-    let Some(hostname) = domain::lookup_host(hostname) else {
+    let Some(hostname) = crate::domain::lookup_host(hostname) else {
         return Err(DeliveryError::SiteNotFound);
     };
     store
@@ -344,7 +358,7 @@ async fn hosted(
         .ok_or(DeliveryError::SiteNotFound)
 }
 
-async fn cached<T: serde::de::DeserializeOwned>(
+pub(crate) async fn cached<T: serde::de::DeserializeOwned>(
     tx: &mut Tx,
     key: &str,
     fingerprint: &[u8],
@@ -358,7 +372,7 @@ async fn cached<T: serde::de::DeserializeOwned>(
     }
 }
 
-async fn remember(
+pub(crate) async fn remember(
     tx: &mut Tx,
     key: &str,
     fingerprint: &[u8],
@@ -371,7 +385,7 @@ async fn remember(
     Ok(())
 }
 
-fn fingerprint(value: &serde_json::Value) -> [u8; 32] {
+pub(crate) fn fingerprint(value: &serde_json::Value) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(serde_json::to_vec(value).expect("fingerprint json"));
     hasher.finalize().into()
@@ -384,7 +398,7 @@ fn read_err(err: authoring::ReadError) -> DeliveryError {
     }
 }
 
-fn access_err(err: access::AccessError) -> DeliveryError {
+pub(crate) fn access_err(err: access::AccessError) -> DeliveryError {
     match err {
         access::AccessError::Forbidden => DeliveryError::Forbidden,
         access::AccessError::IdempotencyMismatch => DeliveryError::IdempotencyMismatch,
@@ -405,7 +419,7 @@ fn session_err(err: identity::SessionError) -> DeliveryError {
     }
 }
 
-fn db(err: impl ToString) -> DeliveryError {
+pub(crate) fn db(err: impl ToString) -> DeliveryError {
     DeliveryError::Database(err.to_string())
 }
 

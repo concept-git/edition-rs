@@ -2,9 +2,11 @@
 
 pub mod redirect;
 
+mod hostname;
 mod prefix;
 pub(crate) mod project;
 
+pub use hostname::{CustomHostname, admit_primary};
 pub(crate) use prefix::{MountRefusal, admit_mount};
 
 pub struct Slug(String);

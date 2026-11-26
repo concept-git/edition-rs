@@ -1,4 +1,4 @@
-//! A private site on a platform hostname, reading only the current release.
+//! A private site, a custom domain, and reading only the current release.
 
 mod adapters;
 mod api;
