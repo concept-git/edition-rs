@@ -4,9 +4,13 @@
 
 **Blocked by:** 05
 
-**Status:** claimed
+**Status:** resolved
 
-- [ ] 列出一个页面的历史修订
-- [ ] 取回某一历史修订后，当前正文等于那一次的正文，修订号比取回前更大
-- [ ] 用过期修订号取回时返回 409 和对方当前页面，不覆盖
-- [ ] 没有空间授权的成员不能取回
+- [x] 列出一个页面的历史修订
+- [x] 取回某一历史修订后，当前正文等于那一次的正文，修订号比取回前更大
+- [x] 用过期修订号取回时返回 409 和对方当前页面，不覆盖
+- [x] 没有空间授权的成员不能取回
+
+## Comments
+
+Resolved on `edition-delivery` after merging `09ff70d`. Page save itself had not been on the integration branch, so that branch was merged first. Proved with `cargo test -p app --test restore_revision --test save_page` on a private Postgres: restore 4 passed, save page 8 passed. Before the routes existed, list and restore returned 404. A crash between the revision insert and the outbox write was not simulated.
