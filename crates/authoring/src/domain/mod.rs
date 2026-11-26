@@ -1,3 +1,4 @@
+pub mod grouping;
 mod toc;
 
 pub use toc::{TocShape, within_seven};

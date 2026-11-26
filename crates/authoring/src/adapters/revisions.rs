@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 
 use super::Objects;
 use super::http::{STORE, idempotency_key, problem};
-use super::pages::{addressed, page_failed, page_response};
+use super::pages::{addressed, page_failed, page_response, readable};
 use crate::domain::Revision;
 use crate::usecase::{ListRevisions, PageRevision, RestoreRevision};
 
@@ -48,12 +48,12 @@ pub(super) struct RevisionResponse {
         ("tenant" = Uuid, Path, description = "Tenant id"),
         ("space" = Uuid, Path, description = "Space id"),
         ("page" = Uuid, Path, description = "Page id"),
-        ("Authorization" = String, Header, description = "Bearer session of a member granted this space")
+        ("Authorization" = String, Header, description = "Bearer session of a member granted this space and kept by any page restriction")
     ),
     responses(
         (status = 200, description = "Historical revisions, oldest first", body = Vec<RevisionResponse>),
         (status = 401, description = "Missing or revoked bearer token", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
-        (status = 403, description = "Caller has no grant, or is an operator", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
+        (status = 403, description = "Caller has no space grant, is left out of a page restriction, or is an operator", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
         (status = 404, description = "Page was not found in this space", body = crate::adapters::http::Problem, content_type = "application/problem+json"),
         (status = 503, description = "Object storage is unavailable", body = crate::adapters::http::Problem, content_type = "application/problem+json")
     )
@@ -65,7 +65,7 @@ pub(super) async fn list_revisions(
     headers: HeaderMap,
 ) -> Response {
     let (tenant_id, _, space_id, page_id) =
-        match addressed(&pool, &headers, &tenant, &space, &page, false).await {
+        match readable(&pool, &headers, &tenant, &space, &page).await {
             Ok(ids) => ids,
             Err(response) => return response,
         };

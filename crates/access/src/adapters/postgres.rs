@@ -1,6 +1,7 @@
 use uuid::Uuid;
 
-use crate::usecase::{AccessError, AccessStore, Grant, Tx};
+use crate::domain::PageLimit;
+use crate::usecase::{AccessError, AccessStore, Grant, PageRestriction, Tx};
 
 #[derive(Clone, Copy)]
 pub struct PgStore;
@@ -91,6 +92,70 @@ impl AccessStore for PgStore {
             });
         };
         Ok(Grant { grant_id, ..grant })
+    }
+
+    async fn page_limit(
+        &self,
+        tx: &mut Tx,
+        space_id: Uuid,
+        page_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<PageLimit, AccessError> {
+        let named: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT user_id FROM access.page_restrictions WHERE space_id = $1 AND page_id = $2",
+        )
+        .bind(space_id)
+        .bind(page_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+        if named.is_empty() {
+            Ok(PageLimit::Open)
+        } else {
+            Ok(PageLimit::Named {
+                caller_named: named.contains(&user_id),
+            })
+        }
+    }
+
+    async fn replace_restriction(
+        &self,
+        tx: &mut Tx,
+        restriction: &PageRestriction,
+    ) -> Result<(), AccessError> {
+        self.clear_restriction(tx, restriction.space_id, restriction.page_id)
+            .await?;
+        for user_id in &restriction.user_ids {
+            sqlx::query(
+                "INSERT INTO access.page_restrictions
+                    (restriction_id, tenant_id, space_id, page_id, user_id)
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(restriction.tenant_id)
+            .bind(restriction.space_id)
+            .bind(restriction.page_id)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+        }
+        Ok(())
+    }
+
+    async fn clear_restriction(
+        &self,
+        tx: &mut Tx,
+        space_id: Uuid,
+        page_id: Uuid,
+    ) -> Result<(), AccessError> {
+        sqlx::query("DELETE FROM access.page_restrictions WHERE space_id = $1 AND page_id = $2")
+            .bind(space_id)
+            .bind(page_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+        Ok(())
     }
 }
 

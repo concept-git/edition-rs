@@ -27,11 +27,13 @@ pub fn routes() -> Router<chassis::PgPool> {
         .merge(super::pages::routes())
         .merge(super::revisions::routes())
         .merge(super::toc::routes())
+        .merge(super::grouping::routes())
 }
 
 pub fn openapi_json() -> String {
     let mut spec = ApiDoc::openapi();
     spec.merge(super::toc::openapi());
+    spec.merge(super::grouping::openapi());
     spec.info.license = None;
     let mut json = spec.to_pretty_json().expect("openapi json");
     if !json.ends_with('\n') {
@@ -326,6 +328,13 @@ pub(super) async fn caller(
             "the caller is not allowed to use this space",
         ));
     }
+    if !principal.credential.allows(identity::CommandScope::Content) {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "this token cannot call content commands",
+        ));
+    }
     let Some(user_id) = principal.user_id else {
         return Err(problem(
             StatusCode::UNAUTHORIZED,
@@ -457,7 +466,7 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-fn authoring_failed(err: crate::usecase::AuthoringError) -> Response {
+pub(super) fn authoring_failed(err: crate::usecase::AuthoringError) -> Response {
     match err {
         crate::usecase::AuthoringError::NotFound => {
             problem(StatusCode::NOT_FOUND, "not_found", "space was not found")

@@ -40,6 +40,24 @@ pub async fn authorize_space(
     .await
 }
 
+pub async fn authorize_page(
+    pool: &chassis::PgPool,
+    subject: Subject,
+    path_tenant: Uuid,
+    space_id: Uuid,
+    page_id: Uuid,
+) -> Result<(), AccessError> {
+    crate::usecase::authorize_page(
+        pool,
+        &crate::adapters::PgStore,
+        subject,
+        path_tenant,
+        space_id,
+        page_id,
+    )
+    .await
+}
+
 pub async fn record_member_grant(
     pool: &chassis::PgPool,
     tenant_id: Uuid,

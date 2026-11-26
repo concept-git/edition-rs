@@ -4,13 +4,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::domain::{Email, FailureCount, Password, PrincipalKind, Role, TenantAccess, TenantName};
+use crate::domain::{
+    CommandScope, Credential, Email, FailureCount, Password, PrincipalKind, Role, ScopeSet,
+    TenantAccess, TenantName,
+};
 
 mod invite;
 
 pub use invite::*;
 
 pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
+
+pub const USER_REGISTERED: &str = "user.registered";
+pub const USER_ERASED: &str = "user.erased";
 
 #[derive(Debug)]
 pub enum SessionError {
@@ -22,6 +28,8 @@ pub enum SessionError {
     Forbidden,
     Conflict,
     IdempotencyMismatch,
+    InsufficientScope,
+    NotFound,
     Password,
     Database(String),
 }
@@ -37,6 +45,8 @@ impl std::fmt::Display for SessionError {
             Self::Forbidden => f.write_str("forbidden"),
             Self::Conflict => f.write_str("conflict"),
             Self::IdempotencyMismatch => f.write_str("idempotency fingerprint mismatch"),
+            Self::InsufficientScope => f.write_str("insufficient scope"),
+            Self::NotFound => f.write_str("machine token was not found"),
             Self::Password => f.write_str("password hash error"),
             Self::Database(message) => f.write_str(message),
         }
@@ -77,6 +87,24 @@ pub struct Principal {
     pub kind: PrincipalKind,
     pub tenant_id: Option<Uuid>,
     pub user_id: Option<Uuid>,
+    pub credential: Credential,
+}
+
+/// A member session clears every scope. A machine token must carry `scope`.
+pub fn require_scope(
+    principal: &Principal,
+    scope: CommandScope,
+) -> Result<(Uuid, Uuid), SessionError> {
+    if principal.kind != PrincipalKind::Member {
+        return Err(SessionError::Unauthenticated);
+    }
+    let (Some(tenant_id), Some(user_id)) = (principal.tenant_id, principal.user_id) else {
+        return Err(SessionError::Unauthenticated);
+    };
+    if !principal.credential.allows(scope) {
+        return Err(SessionError::InsufficientScope);
+    }
+    Ok((tenant_id, user_id))
 }
 
 pub enum Me {
@@ -238,6 +266,55 @@ pub trait IdentityStore {
         pool: &chassis::PgPool,
         token_hash: &[u8],
     ) -> Result<bool, SessionError>;
+
+    async fn insert_machine_token(
+        &self,
+        tx: &mut Tx,
+        token: &NewMachineToken<'_>,
+    ) -> Result<(), SessionError>;
+
+    async fn find_machine_token(
+        &self,
+        pool: &chassis::PgPool,
+        token_hash: &[u8],
+    ) -> Result<Option<MachineTokenRecord>, SessionError>;
+
+    async fn revoke_machine_token(
+        &self,
+        tx: &mut Tx,
+        user_id: Uuid,
+        token_id: Uuid,
+    ) -> Result<bool, SessionError>;
+}
+
+pub struct NewMachineToken<'a> {
+    pub token_id: Uuid,
+    pub tenant_id: Uuid,
+    pub user_id: Uuid,
+    pub token_hash: &'a [u8],
+    pub scopes: &'a [String],
+}
+
+pub struct MachineTokenRecord {
+    pub tenant_id: Uuid,
+    pub user_id: Uuid,
+    pub scopes: Vec<String>,
+}
+
+pub struct IssueMachineToken {
+    pub idempotency_key: String,
+    pub tenant_id: Uuid,
+    pub user_id: Uuid,
+    pub scopes: ScopeSet,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct IssuedMachineToken {
+    pub token: String,
+    pub token_id: Uuid,
+    pub tenant_id: Uuid,
+    pub user_id: Uuid,
+    pub scopes: Vec<String>,
 }
 
 pub async fn register(
@@ -284,6 +361,14 @@ pub async fn register(
             },
         )
         .await?;
+    let registered = serde_json::to_vec(&serde_json::json!({
+        "user_id": user_id,
+        "email": cmd.email.as_str(),
+    }))
+    .map_err(db)?;
+    chassis::enqueue(&mut tx, USER_REGISTERED, &registered)
+        .await
+        .map_err(db)?;
     let token = insert_session(store, &mut tx, tenant_id, user_id).await?;
     store
         .insert_claim(&mut tx, &cmd.idempotency_key, tenant_id)
@@ -455,6 +540,18 @@ pub async fn authenticate(
             kind: PrincipalKind::Member,
             tenant_id: Some(session.tenant_id),
             user_id: Some(session.user_id),
+            credential: Credential::Session,
+        });
+    }
+    if let Some(machine) = store.find_machine_token(pool, &hash).await? {
+        let scopes = ScopeSet::parse(&machine.scopes).map_err(|detail| {
+            SessionError::Database(format!("machine token scopes are invalid: {detail}"))
+        })?;
+        return Ok(Principal {
+            kind: PrincipalKind::Member,
+            tenant_id: Some(machine.tenant_id),
+            user_id: Some(machine.user_id),
+            credential: Credential::Machine(scopes),
         });
     }
     if store.operator_session_exists(pool, &hash).await? {
@@ -462,9 +559,81 @@ pub async fn authenticate(
             kind: PrincipalKind::Operator,
             tenant_id: None,
             user_id: None,
+            credential: Credential::Session,
         });
     }
     Err(SessionError::Unauthenticated)
+}
+
+pub async fn issue_machine_token(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    cmd: IssueMachineToken,
+) -> Result<IssuedMachineToken, SessionError> {
+    let fingerprint = token_fingerprint(cmd.scopes);
+    let mut tx = chassis::begin(pool, cmd.tenant_id).await.map_err(db)?;
+    store
+        .lock_scope(
+            &mut tx,
+            &format!("machine-token\n{}\n{}", cmd.tenant_id, cmd.idempotency_key),
+        )
+        .await?;
+    if let Some(existing) = stored_token(&mut tx, &cmd.idempotency_key, &fingerprint).await? {
+        tx.commit().await.map_err(db)?;
+        return Ok(existing);
+    }
+    ensure_open(store, &mut tx, cmd.tenant_id).await?;
+    if store.find_account(&mut tx, cmd.user_id).await?.is_none() {
+        return Err(SessionError::Unauthenticated);
+    }
+    let token = new_token();
+    let token_id = Uuid::now_v7();
+    let scopes: Vec<String> = cmd.scopes.names().into_iter().map(str::to_string).collect();
+    let hash = sha256(token.as_bytes());
+    store
+        .insert_machine_token(
+            &mut tx,
+            &NewMachineToken {
+                token_id,
+                tenant_id: cmd.tenant_id,
+                user_id: cmd.user_id,
+                token_hash: &hash,
+                scopes: &scopes,
+            },
+        )
+        .await?;
+    let issued = IssuedMachineToken {
+        token,
+        token_id,
+        tenant_id: cmd.tenant_id,
+        user_id: cmd.user_id,
+        scopes,
+    };
+    let body = serde_json::to_vec(&issued).map_err(db)?;
+    chassis::store_idempotency(&mut tx, &cmd.idempotency_key, &fingerprint, &body)
+        .await
+        .map_err(idem)?;
+    tx.commit().await.map_err(db)?;
+    Ok(issued)
+}
+
+pub async fn revoke_machine_token(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    token_id: Uuid,
+) -> Result<(), SessionError> {
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    ensure_open(store, &mut tx, tenant_id).await?;
+    let revoked = store
+        .revoke_machine_token(&mut tx, user_id, token_id)
+        .await?;
+    if !revoked {
+        return Err(SessionError::NotFound);
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(())
 }
 
 pub async fn member_exists(
@@ -558,11 +727,11 @@ pub async fn tenant(
     token: &str,
     tenant_id: Uuid,
 ) -> Result<TenantState, SessionError> {
-    let session = authenticated(pool, store, token).await?;
-    if session.tenant_id != tenant_id {
+    let (actor_tenant, _) = authenticated(pool, store, token).await?;
+    if actor_tenant != tenant_id {
         return Err(SessionError::TenantNotFound);
     }
-    let mut tx = chassis::begin(pool, session.tenant_id).await.map_err(db)?;
+    let mut tx = chassis::begin(pool, actor_tenant).await.map_err(db)?;
     let Some(tenant) = store.find_tenant(&mut tx, tenant_id).await? else {
         return Err(SessionError::TenantNotFound);
     };
@@ -576,11 +745,11 @@ pub async fn freeze(
     token: &str,
     tenant_id: Uuid,
 ) -> Result<TenantState, SessionError> {
-    let session = authenticated(pool, store, token).await?;
-    if session.tenant_id != tenant_id {
+    let (actor_tenant, _) = authenticated(pool, store, token).await?;
+    if actor_tenant != tenant_id {
         return Err(SessionError::TenantNotFound);
     }
-    let mut tx = chassis::begin(pool, session.tenant_id).await.map_err(db)?;
+    let mut tx = chassis::begin(pool, actor_tenant).await.map_err(db)?;
     let Some(tenant) = store.freeze_tenant(&mut tx, tenant_id).await? else {
         return Err(SessionError::TenantNotFound);
     };
@@ -592,10 +761,9 @@ async fn authenticated(
     pool: &chassis::PgPool,
     store: &impl IdentityStore,
     token: &str,
-) -> Result<SessionRecord, SessionError> {
-    live_session(pool, store, token)
-        .await?
-        .ok_or(SessionError::Unauthenticated)
+) -> Result<(Uuid, Uuid), SessionError> {
+    let principal = authenticate(pool, store, token).await?;
+    require_scope(&principal, CommandScope::Identity)
 }
 
 pub async fn require_open_tenant(
@@ -702,6 +870,32 @@ async fn stored_member(
             Ok(Some(created))
         }
     }
+}
+
+async fn stored_token(
+    tx: &mut Tx,
+    key: &str,
+    fingerprint: &[u8],
+) -> Result<Option<IssuedMachineToken>, SessionError> {
+    match chassis::lookup_idempotency(tx, key, fingerprint)
+        .await
+        .map_err(idem)?
+    {
+        chassis::Idempotency::New => Ok(None),
+        chassis::Idempotency::Replay(body) => {
+            let issued = serde_json::from_slice(&body).map_err(db)?;
+            Ok(Some(issued))
+        }
+    }
+}
+
+fn token_fingerprint(scopes: ScopeSet) -> [u8; 32] {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "op": "issue_machine_token",
+        "scopes": scopes.names(),
+    }))
+    .expect("fingerprint json");
+    sha256(&body)
 }
 
 fn member_fingerprint(cmd: &CreateMemberCommand) -> [u8; 32] {
