@@ -4,7 +4,7 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 有授权的成员可以创建页面；格式只能是 markdown、html、text
 - [ ] 保存必须带上当前修订号；成功后修订号增加，正文按内容哈希放进对象存储

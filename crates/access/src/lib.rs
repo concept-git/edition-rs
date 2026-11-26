@@ -1,9 +1,8 @@
-//! Authorization decisions. Other modules ask here and keep their own aggregates.
+//! Grants on spaces. Decisions stay here; authoring keeps the space aggregate.
 
-pub struct Access;
+mod adapters;
+mod api;
+mod domain;
+mod usecase;
 
-impl Access {
-    pub fn boot() -> Self {
-        Self
-    }
-}
+pub use api::*;

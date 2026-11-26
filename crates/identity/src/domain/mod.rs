@@ -208,3 +208,20 @@ impl InvitationStatus {
 pub fn owner_deletion_refused(owner_count: usize, target_is_owner: bool) -> bool {
     target_is_owner && owner_count <= 1
 }
+
+/// Session principal. Owners and other tenant users are members.
+/// Operators are not created by registration.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PrincipalKind {
+    Member,
+    Operator,
+}
+
+impl PrincipalKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Member => "member",
+            Self::Operator => "operator",
+        }
+    }
+}

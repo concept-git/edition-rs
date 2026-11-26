@@ -89,14 +89,14 @@ pub(super) struct JoinBody {
 }
 
 #[derive(Serialize, ToSchema)]
-pub(super) struct MemberBody {
+pub(super) struct TeamMemberBody {
     user_id: Uuid,
     email: String,
 }
 
 #[derive(Serialize, ToSchema)]
 pub(super) struct MembersBody {
-    members: Vec<MemberBody>,
+    members: Vec<TeamMemberBody>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -210,7 +210,7 @@ pub(super) async fn list_members(
         Ok(members) => Json(MembersBody {
             members: members
                 .into_iter()
-                .map(|member| MemberBody {
+                .map(|member| TeamMemberBody {
                     user_id: member.user_id,
                     email: member.email,
                 })

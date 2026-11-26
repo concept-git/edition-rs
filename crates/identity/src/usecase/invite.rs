@@ -605,10 +605,12 @@ fn session_err(err: SessionError) -> InviteError {
         SessionError::Unauthenticated => InviteError::Unauthenticated,
         SessionError::IdempotencyMismatch => InviteError::IdempotencyMismatch,
         SessionError::Password => InviteError::Password,
+        SessionError::Forbidden => InviteError::Forbidden,
         SessionError::InvalidCredentials
         | SessionError::AccountLocked
         | SessionError::TenantFrozen
         | SessionError::TenantNotFound
+        | SessionError::Conflict
         | SessionError::Database(_) => InviteError::Database(err.to_string()),
     }
 }

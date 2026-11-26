@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Identity",
-    "description": "Register a tenant owner, sign in, freeze a tenant, and invite people onto a team.",
+    "description": "Register a tenant owner, add a member, sign in, freeze a tenant, and invite people onto a team.",
     "version": "0.1.0"
   },
   "paths": {
@@ -99,6 +99,46 @@
           },
           "403": {
             "description": "Tenant is frozen",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/operator": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "exchange_operator",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OperatorBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Operator session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperatorSessionBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Operator token was rejected",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -572,6 +612,106 @@
           },
           "409": {
             "description": "Invitation expired, already accepted, or key reused",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tenants/{tenant}/members": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "operationId": "create_member",
+        "parameters": [
+          {
+            "name": "tenant",
+            "in": "path",
+            "description": "Tenant id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Authorization",
+            "in": "header",
+            "description": "Bearer session of the tenant owner",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Same key and same body returns the first member",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemberBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Member of the tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberCreatedBody"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Rejected input",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or revoked bearer token",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller cannot add a member here",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Key already used for a different body, or email is taken",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1165,13 +1305,71 @@
       "MeBody": {
         "type": "object",
         "required": [
-          "user_id",
-          "tenant_id",
-          "email",
-          "role"
+          "kind"
         ],
         "properties": {
           "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tenant_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "user_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          }
+        }
+      },
+      "MemberBody": {
+        "type": "object",
+        "required": [
+          "email",
+          "password"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email"
+          },
+          "password": {
+            "type": "string",
+            "format": "password"
+          }
+        }
+      },
+      "MemberCreatedBody": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "tenant_id",
+          "email",
+          "role",
+          "kind"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "kind": {
             "type": "string"
           },
           "role": {
@@ -1180,22 +1378,6 @@
           "tenant_id": {
             "type": "string",
             "format": "uuid"
-          },
-          "user_id": {
-            "type": "string",
-            "format": "uuid"
-          }
-        }
-      },
-      "MemberBody": {
-        "type": "object",
-        "required": [
-          "user_id",
-          "email"
-        ],
-        "properties": {
-          "email": {
-            "type": "string"
           },
           "user_id": {
             "type": "string",
@@ -1212,8 +1394,38 @@
           "members": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/MemberBody"
+              "$ref": "#/components/schemas/TeamMemberBody"
             }
+          }
+        }
+      },
+      "OperatorBody": {
+        "type": "object",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string"
+          }
+        }
+      },
+      "OperatorSessionBody": {
+        "type": "object",
+        "required": [
+          "token",
+          "token_type",
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "token": {
+            "type": "string"
+          },
+          "token_type": {
+            "type": "string"
           }
         }
       },
@@ -1329,6 +1541,22 @@
           }
         }
       },
+      "TeamMemberBody": {
+        "type": "object",
+        "required": [
+          "user_id",
+          "email"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "TenantBody": {
         "type": "object",
         "required": [
@@ -1370,7 +1598,7 @@
     },
     {
       "name": "tenants",
-      "description": "Tenant freeze"
+      "description": "Tenant members and freeze"
     },
     {
       "name": "teams",

@@ -113,7 +113,7 @@ impl IdentityStore for PgStore {
         .bind(user.role.as_str())
         .execute(&mut **tx)
         .await
-        .map_err(db)?;
+        .map_err(user_write)?;
         Ok(())
     }
 
@@ -284,6 +284,61 @@ impl IdentityStore for PgStore {
             tenant_id,
             user_id,
         }))
+    }
+
+    async fn lock_scope(&self, tx: &mut Tx, scope: &str) -> Result<(), SessionError> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 2))")
+            .bind(scope)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    async fn insert_operator_session(
+        &self,
+        pool: &chassis::PgPool,
+        session_id: Uuid,
+        token_hash: &[u8],
+    ) -> Result<(), SessionError> {
+        let mut tx = pool.begin().await.map_err(db)?;
+        sqlx::query("SELECT set_config('app.operator_session', 'on', true)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        sqlx::query(
+            "INSERT INTO identity.operator_sessions (session_id, token_hash) VALUES ($1, $2)",
+        )
+        .bind(session_id)
+        .bind(token_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(())
+    }
+
+    async fn operator_session_exists(
+        &self,
+        pool: &chassis::PgPool,
+        token_hash: &[u8],
+    ) -> Result<bool, SessionError> {
+        let mut tx = pool.begin().await.map_err(db)?;
+        sqlx::query("SELECT set_config('app.token_hash', $1, true)")
+            .bind(hex_encode(token_hash))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        let found: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT session_id FROM identity.operator_sessions
+             WHERE token_hash = $1 AND revoked_at IS NULL",
+        )
+        .bind(token_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(found.is_some())
     }
 }
 
@@ -573,4 +628,13 @@ fn team_write(err: sqlx::Error) -> InviteError {
         }
     }
     InviteError::Database(err.to_string())
+}
+
+fn user_write(err: sqlx::Error) -> SessionError {
+    if let sqlx::Error::Database(db_err) = &err {
+        if db_err.code().as_deref() == Some("23505") {
+            return SessionError::Conflict;
+        }
+    }
+    SessionError::Database(err.to_string())
 }

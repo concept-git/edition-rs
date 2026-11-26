@@ -1,9 +1,8 @@
 //! Space, page, revision, and table of contents.
 
-pub struct Authoring;
+mod adapters;
+mod api;
+mod domain;
+mod usecase;
 
-impl Authoring {
-    pub fn boot() -> Self {
-        Self
-    }
-}
+pub use api::*;
