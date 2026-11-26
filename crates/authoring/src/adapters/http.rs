@@ -25,6 +25,7 @@ pub fn routes() -> Router<chassis::PgPool> {
             get(read_space).patch(modify_space),
         )
         .merge(super::pages::routes())
+        .merge(super::revisions::routes())
 }
 
 pub fn openapi_json() -> String {
@@ -39,7 +40,11 @@ pub fn openapi_json() -> String {
 
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "Authoring", version = "0.1.0", description = "Create a space and save its pages."),
+    info(
+        title = "Authoring",
+        version = "0.1.0",
+        description = "Create a space, save its pages, and restore a historical revision."
+    ),
     paths(
         create_space,
         read_space,
@@ -48,7 +53,9 @@ pub fn openapi_json() -> String {
         super::pages::read_page,
         super::pages::save_page,
         super::pages::discard_page,
-        super::pages::restore_page
+        super::pages::restore_page,
+        super::revisions::list_revisions,
+        super::revisions::restore_revision
     ),
     components(schemas(
         CreateSpaceBody,
@@ -58,9 +65,11 @@ pub fn openapi_json() -> String {
         super::pages::CreatePageBody,
         super::pages::SavePageBody,
         super::pages::PageResponse,
-        super::pages::PageProblem
+        super::pages::PageProblem,
+        super::revisions::RestoreRevisionBody,
+        super::revisions::RevisionResponse
     )),
-    tags((name = "authoring", description = "Spaces and pages"))
+    tags((name = "authoring", description = "Spaces, pages, and revisions"))
 )]
 struct ApiDoc;
 
