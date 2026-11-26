@@ -586,6 +586,11 @@ fn invite_failure(err: InviteError) -> Response {
             "forbidden",
             "the signed-in user cannot do that",
         ),
+        InviteError::InsufficientScope => (
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "this token cannot call identity commands",
+        ),
         InviteError::IdempotencyMismatch => (
             StatusCode::CONFLICT,
             "idempotency_fingerprint_mismatch",
