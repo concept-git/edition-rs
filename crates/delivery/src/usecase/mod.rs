@@ -310,7 +310,7 @@ pub(crate) struct CurrentPages {
 
 pub(crate) async fn current_pages(
     pool: &chassis::PgPool,
-    store: &(impl DeliveryStore + mounts::MountRows),
+    store: &(impl DeliveryStore + mounts::MountRows + project::ProjectionStore),
     subject: access::Subject,
     hostname: &str,
 ) -> Result<CurrentPages, DeliveryError> {

@@ -10,8 +10,8 @@
 - [x] 投影中途失败时，读者仍看到上一份完整版本，看不到新版本的半份页面
 - [x] 失败之后，空间的当前 Release 指针仍指向已经提升的那一份
 - [x] 投影重试成功后，读者才切换到新的完整版本
-- [ ] 搜索在投影完成前不混入新版本的半份页面
+- [x] 搜索在投影完成前不混入新版本的半份页面
 
 ## Comments
 
-Resolved on `edition-delivery` after merging `d20a751`. Proved with `DATABASE_URL=postgres://edition:edition@127.0.0.1:54418/edition cargo test -p app --test projection --test mounts --test reader -- --test-threads=1`: all three passed. Before the copy existed, the reader showed the new release as soon as it was promoted, including a partial page. Search is not on this branch, so the search line was not proved. A site can still serve one complete copy per mounted space.
+Resolved on `edition-delivery` after merging `d20a751`. Proved with `DATABASE_URL=postgres://edition:edition@127.0.0.1:54418/edition cargo test -p app --test projection --test mounts --test reader -- --test-threads=1`: all three passed. Before the copy existed, the reader showed the new release as soon as it was promoted, including a partial page. Search stays on the last complete projection. Proved by `search_stays_on_the_complete_projection_when_copying_fails`.

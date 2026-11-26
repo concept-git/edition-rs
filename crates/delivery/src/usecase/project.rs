@@ -43,6 +43,13 @@ pub trait ProjectionStore {
         site_id: Uuid,
         space_id: Uuid,
     ) -> Result<Vec<Copy>, DeliveryError>;
+
+    async fn served_release_id(
+        &self,
+        tx: &mut Tx,
+        site_id: Uuid,
+        space_id: Uuid,
+    ) -> Result<Option<Uuid>, DeliveryError>;
 }
 
 /// Copies the current release after that release transaction has committed.

@@ -147,7 +147,7 @@ pub async fn remove(
 
 pub async fn indexed_releases(
     pool: &chassis::PgPool,
-    store: &impl MountRows,
+    store: &(impl MountRows + super::project::ProjectionStore),
     tenant_id: Uuid,
     site_id: Uuid,
 ) -> Result<Vec<(Uuid, Vec<ReleasedPage>)>, DeliveryError> {
@@ -156,10 +156,17 @@ pub async fn indexed_releases(
     tx.commit().await.map_err(db)?;
     let mut releases = Vec::new();
     for mount in mounts {
-        let release = space_release(pool, tenant_id, mount.space_id).await?;
-        if let Some(release_id) = release.release_id {
-            releases.push((release_id, release.pages));
-        }
+        let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+        let release_id = store
+            .served_release_id(&mut tx, site_id, mount.space_id)
+            .await?;
+        tx.commit().await.map_err(db)?;
+        let Some(release_id) = release_id else {
+            continue;
+        };
+        let pages =
+            super::project::served_pages(pool, store, tenant_id, site_id, mount.space_id).await?;
+        releases.push((release_id, pages));
     }
     Ok(releases)
 }
@@ -199,7 +206,6 @@ async fn paths_of(
 }
 
 struct SpaceRelease {
-    release_id: Option<Uuid>,
     pages: Vec<ReleasedPage>,
 }
 
@@ -220,10 +226,7 @@ async fn space_release(
         .await
         .map_err(|err| DeliveryError::Database(err.to_string()))?;
     let Some(release) = current else {
-        return Ok(SpaceRelease {
-            release_id: None,
-            pages: Vec::new(),
-        });
+        return Ok(SpaceRelease { pages: Vec::new() });
     };
     let pages = release
         .pages
@@ -236,10 +239,7 @@ async fn space_release(
             trashed: page.trashed,
         })
         .collect();
-    Ok(SpaceRelease {
-        release_id: Some(release.release_id),
-        pages,
-    })
+    Ok(SpaceRelease { pages })
 }
 
 fn member(tenant_id: Uuid, user_id: Uuid) -> access::Subject {

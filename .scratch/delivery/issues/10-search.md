@@ -14,4 +14,4 @@
 
 ## Comments
 
-Resolved on `edition-delivery` at `1544c90`. Proved with `DATABASE_URL=postgres://edition:edition@127.0.0.1:54420/edition MEILISEARCH_URL=http://127.0.0.1:7701 cargo test -p app --test search --test health --test projection -- --test-threads=1`: search 2, health 3, projection 1. Before the route existed, search returned an empty 404. Search follows the current release pointer. It was not checked against a projection that failed halfway.
+Resolved on `edition-delivery` at `1544c90`. Proved with `DATABASE_URL=postgres://edition:edition@127.0.0.1:54420/edition MEILISEARCH_URL=http://127.0.0.1:7701 cargo test -p app --test search --test health --test projection -- --test-threads=1`: search 2, health 3, projection 1. Before the route existed, search returned an empty 404. Search follows the complete projection, so a failed copy does not add the new pages to search. Proved by `search_stays_on_the_complete_projection_when_copying_fails`.

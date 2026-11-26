@@ -58,7 +58,7 @@ impl Search {
     pub async fn find(
         &self,
         pool: &chassis::PgPool,
-        store: &(impl DeliveryStore + MountRows),
+        store: &(impl DeliveryStore + MountRows + crate::usecase::project::ProjectionStore),
         bytes: &impl PageBytes,
         subject: access::Subject,
         hostname: &str,

@@ -690,3 +690,225 @@ async fn search_and_health_fail_when_meilisearch_is_down() {
     assert!(!missed.to_string().contains("visible lighthouse"));
     assert!(missed["hits"].is_null(), "{missed}");
 }
+
+#[tokio::test]
+async fn search_stays_on_the_complete_projection_when_copying_fails() {
+    let dir = workspace();
+    let app = service(&dir).await;
+    let owner = register(&app, "owner").await;
+    let tenant_id = owner["tenant_id"].as_str().unwrap();
+    let owner_token = owner["token"].as_str().unwrap();
+    let (status, _, space) = send(
+        &app,
+        "POST",
+        &format!("/tenants/{tenant_id}/spaces"),
+        Some(&json!({ "name": uniq("handbook"), "kind": "synced" })),
+        Some(&uniq("idem")),
+        Some(owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{space}");
+    let space_id = space["space_id"].as_str().unwrap();
+    let (status, _, guide) = send(
+        &app,
+        "POST",
+        &format!("/tenants/{tenant_id}/spaces/{space_id}/pages"),
+        Some(&json!({
+            "path": "guide/start",
+            "format": "markdown",
+            "body": "steady beacon",
+        })),
+        Some(&uniq("idem")),
+        Some(owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{guide}");
+
+    let slug = uniq("handbook");
+    let (status, _, site) = send(
+        &app,
+        "POST",
+        &format!("/tenants/{tenant_id}/sites"),
+        Some(&json!({ "slug": slug })),
+        Some(&uniq("idem")),
+        Some(owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{site}");
+    let hostname = site["hostname"].as_str().unwrap().to_string();
+    let site_id = site["site_id"].as_str().unwrap();
+    let (status, _, mount) = send(
+        &app,
+        "POST",
+        &format!("/tenants/{tenant_id}/sites/{site_id}/mounts"),
+        Some(&json!({ "space_id": space_id })),
+        Some(&uniq("idem")),
+        Some(owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{mount}");
+    let reader = add_member(&app, &owner, "reader").await;
+    let (status, _, grant) = send(
+        &app,
+        "POST",
+        &format!("/tenants/{tenant_id}/site-grants"),
+        Some(&json!({
+            "site_id": site_id,
+            "user_id": reader["user_id"],
+        })),
+        Some(&uniq("idem")),
+        Some(owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{grant}");
+    let (status, _, session) = send(
+        &app,
+        "POST",
+        "/auth/session",
+        Some(&json!({
+            "email": reader["email"],
+            "password": "member-secret",
+        })),
+        None,
+        None,
+        Some(&hostname),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let reader_token = session["token"].as_str().unwrap();
+
+    let (status, _, built) = send(
+        &app,
+        "POST",
+        &format!("/tenants/{tenant_id}/spaces/{space_id}/releases"),
+        Some(&json!({})),
+        Some(&uniq("idem")),
+        Some(owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{built}");
+    let first_id = built["release_id"].as_str().unwrap().to_string();
+    let (status, _, promoted) = send(
+        &app,
+        "POST",
+        &format!("/tenants/{tenant_id}/spaces/{space_id}/releases/{first_id}/promote"),
+        None,
+        Some(&uniq("idem")),
+        Some(owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    let (status, _, found) = search(&app, "beacon", Some(reader_token), Some(&hostname)).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    assert_eq!(found["release_id"], first_id);
+
+    let path = "notes/next";
+    let trigger = arm_halfway(path).await.expect("documents table");
+    let (status, _, extra) = send(
+        &app,
+        "POST",
+        &format!("/tenants/{tenant_id}/spaces/{space_id}/pages"),
+        Some(&json!({
+            "path": path,
+            "format": "markdown",
+            "body": "unprojected flare",
+        })),
+        Some(&uniq("idem")),
+        Some(owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{extra}");
+    let (status, _, second) = send(
+        &app,
+        "POST",
+        &format!("/tenants/{tenant_id}/spaces/{space_id}/releases"),
+        Some(&json!({})),
+        Some(&uniq("idem")),
+        Some(owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let second_id = second["release_id"].as_str().unwrap();
+    let (status, content_type, failed) = send(
+        &app,
+        "POST",
+        &format!("/tenants/{tenant_id}/spaces/{space_id}/releases/{second_id}/promote"),
+        None,
+        Some(&uniq("idem")),
+        Some(owner_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{failed}");
+    assert_problem(
+        status,
+        content_type.as_deref(),
+        &failed,
+        "projection_failed",
+    );
+
+    let (status, _, flare) = search(&app, "flare", Some(reader_token), Some(&hostname)).await;
+    assert_eq!(status, StatusCode::OK, "{flare}");
+    assert_eq!(flare["release_id"], first_id);
+    assert!(hits_of(&flare).is_empty(), "{flare}");
+    assert!(!flare.to_string().contains("unprojected flare"));
+    let (status, _, beacon) = search(&app, "beacon", Some(reader_token), Some(&hostname)).await;
+    assert_eq!(status, StatusCode::OK, "{beacon}");
+    assert_eq!(beacon["release_id"], first_id);
+    assert_eq!(
+        hits_of(&beacon),
+        vec![("guide/start".to_string(), 1, "steady beacon".to_string())]
+    );
+    disarm(&trigger).await;
+}
+
+async fn exec(sql: &str) -> Result<(), sqlx::Error> {
+    let pool = chassis::connect(&superuser()).await.expect("superuser");
+    sqlx::query(sql).execute(&pool).await?;
+    Ok(())
+}
+
+async fn arm_halfway(path: &str) -> Option<String> {
+    let name = uniq("fail_project").replace('-', "_");
+    let function = format!(
+        "CREATE FUNCTION delivery.{name}()
+         RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF NEW.path = '{path}' THEN
+             RAISE EXCEPTION 'forced projection failure';
+           END IF;
+           RETURN NEW;
+         END;
+         $$"
+    );
+    if exec(&function).await.is_err() {
+        return None;
+    }
+    let trigger = format!(
+        "CREATE TRIGGER {name}
+         BEFORE INSERT ON delivery.documents
+         FOR EACH ROW EXECUTE FUNCTION delivery.{name}()"
+    );
+    if exec(&trigger).await.is_err() {
+        let _ = exec(&format!("DROP FUNCTION IF EXISTS delivery.{name}()")).await;
+        return None;
+    }
+    Some(name)
+}
+
+async fn disarm(name: &str) {
+    let _ = exec(&format!(
+        "DROP TRIGGER IF EXISTS {name} ON delivery.documents"
+    ))
+    .await;
+    let _ = exec(&format!("DROP FUNCTION IF EXISTS delivery.{name}()")).await;
+}

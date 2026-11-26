@@ -154,6 +154,23 @@ impl ProjectionStore for PgStore {
             })
             .collect())
     }
+
+    async fn served_release_id(
+        &self,
+        tx: &mut Tx,
+        site_id: Uuid,
+        space_id: Uuid,
+    ) -> Result<Option<Uuid>, DeliveryError> {
+        let row: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT release_id FROM delivery.projections WHERE site_id = $1 AND space_id = $2",
+        )
+        .bind(site_id)
+        .bind(space_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(row.map(|row| row.0))
+    }
 }
 
 fn db(err: impl ToString) -> DeliveryError {
