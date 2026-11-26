@@ -157,6 +157,17 @@ struct Problem {
     code: &'static str,
 }
 
+#[derive(Serialize, ToSchema)]
+pub(super) struct DriftConflict {
+    #[serde(rename = "type")]
+    r#type: &'static str,
+    title: &'static str,
+    status: u16,
+    detail: &'static str,
+    code: &'static str,
+    drift_id: Uuid,
+}
+
 #[utoipa::path(
     get,
     path = "/tenants/{tenant}/spaces/{space}/releases",
@@ -815,7 +826,32 @@ pub(super) fn failed(err: ReleaseError) -> Response {
             tracing::warn!(error = %message, "release request failed");
             database_problem()
         }
+        ReleaseError::DriftUnconfirmed(drift_id) => drift_conflict(drift_id),
+        ReleaseError::DriftNotSeen => problem(
+            StatusCode::CONFLICT,
+            "drift_not_seen",
+            "confirmation does not cover the drift that was seen",
+        ),
     }
+}
+
+pub(super) fn drift_conflict(drift_id: Uuid) -> Response {
+    let body = DriftConflict {
+        r#type: "about:blank",
+        title: StatusCode::CONFLICT
+            .canonical_reason()
+            .unwrap_or("Conflict"),
+        status: StatusCode::CONFLICT.as_u16(),
+        detail: "a hotfix drifted from the last import",
+        code: "drift_unconfirmed",
+        drift_id,
+    };
+    let mut response = (StatusCode::CONFLICT, Json(body)).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/problem+json"),
+    );
+    response
 }
 
 fn database_problem() -> Response {

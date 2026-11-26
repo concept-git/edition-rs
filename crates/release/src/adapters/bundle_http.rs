@@ -13,8 +13,8 @@ use super::http::{idempotency_key, parse_id, prepare, problem};
 use super::objects::BundleObjects;
 use super::postgres::PgStore;
 use crate::usecase::{
-    AttemptError, BundleView, ExportCommand, ImportCommand, IncomingEntry, ReleaseError,
-    RetryExport, RetryImport,
+    AttemptError, BundleView, ConfirmDrift, ExportCommand, ImportCommand, IncomingEntry,
+    ReleaseError, RetryExport, RetryImport,
 };
 
 const STORE: PgStore = PgStore;
@@ -45,6 +45,10 @@ pub(super) fn routes() -> Router<chassis::PgPool> {
             "/tenants/{tenant}/spaces/{space}/exports/{export}/retry",
             post(retry_export),
         )
+        .route(
+            "/tenants/{tenant}/spaces/{space}/drifts/{drift}/confirm",
+            post(confirm_drift),
+        )
 }
 
 pub(super) fn openapi() -> utoipa::openapi::OpenApi {
@@ -59,9 +63,18 @@ pub(super) fn openapi() -> utoipa::openapi::OpenApi {
         retry_import,
         export_bundle,
         read_export,
-        retry_export
+        retry_export,
+        confirm_drift
     ),
-    components(schemas(ManifestBody, EntryBody, ImportResponse, ExportResponse, JobProblem, EmptyBody)),
+    components(schemas(
+        ManifestBody,
+        EntryBody,
+        ImportResponse,
+        ExportResponse,
+        JobProblem,
+        EmptyBody,
+        ConfirmedDrift
+    )),
     tags((name = "bundle", description = "Import and export one bundle format"))
 )]
 struct BundleApi;
@@ -115,6 +128,14 @@ struct JobProblem {
     export_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     release_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    drift_id: Option<Uuid>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct ConfirmedDrift {
+    drift_id: Uuid,
+    space_id: Uuid,
 }
 
 #[utoipa::path(
@@ -133,7 +154,7 @@ struct JobProblem {
         (status = 400, description = "Rejected bundle", body = JobProblem, content_type = "application/problem+json"),
         (status = 401, description = "Missing bearer token", body = JobProblem, content_type = "application/problem+json"),
         (status = 403, description = "Caller cannot use this space", body = JobProblem, content_type = "application/problem+json"),
-        (status = 409, description = "Authored space or idempotency mismatch", body = JobProblem, content_type = "application/problem+json"),
+        (status = 409, description = "Authored space, unconfirmed drift, or idempotency mismatch", body = JobProblem, content_type = "application/problem+json"),
         (status = 500, description = "Import failed and can be retried", body = JobProblem, content_type = "application/problem+json")
     )
 )]
@@ -154,6 +175,7 @@ async fn import_bundle(
     };
     match crate::usecase::import_bundle(
         &pool,
+        &STORE,
         &STORE,
         &STORE,
         &objects,
@@ -242,6 +264,7 @@ async fn retry_import(
     };
     match crate::usecase::retry_import(
         &pool,
+        &STORE,
         &STORE,
         &STORE,
         &objects,
@@ -505,6 +528,65 @@ fn export_response(status: StatusCode, view: &BundleView) -> Response {
         .into_response()
 }
 
+#[utoipa::path(
+    post,
+    path = "/tenants/{tenant}/spaces/{space}/drifts/{drift}/confirm",
+    tag = "bundle",
+    params(
+        ("tenant" = Uuid, Path, description = "Tenant id"),
+        ("space" = Uuid, Path, description = "Space id"),
+        ("drift" = Uuid, Path, description = "Drift id returned when import was refused"),
+        ("Authorization" = String, Header, description = "Bearer session of a member granted this space"),
+        ("Idempotency-Key" = String, Header, description = "Same key and same drift returns the first confirmation")
+    ),
+    request_body = EmptyBody,
+    responses(
+        (status = 200, description = "This drift may be overwritten by the next import", body = ConfirmedDrift),
+        (status = 401, description = "Missing bearer token", body = JobProblem, content_type = "application/problem+json"),
+        (status = 409, description = "The drift id is not the one currently seen", body = JobProblem, content_type = "application/problem+json")
+    )
+)]
+async fn confirm_drift(
+    State(pool): State<chassis::PgPool>,
+    Path((tenant, space, drift)): Path<(String, String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let (tenant_id, space_id, key) = match caller(&pool, &headers, &tenant, &space).await {
+        Ok(caller) => caller,
+        Err(response) => return response,
+    };
+    let drift_id = match parse_id(&drift, "drift id must be a uuid") {
+        Ok(drift_id) => drift_id,
+        Err(response) => return response,
+    };
+    if let Err(response) = plain_object(&body) {
+        return response;
+    }
+    match crate::usecase::confirm_drift(
+        &pool,
+        &STORE,
+        ConfirmDrift {
+            idempotency_key: key,
+            tenant_id,
+            space_id,
+            drift_id,
+        },
+    )
+    .await
+    {
+        Ok(confirmed) => (
+            StatusCode::OK,
+            Json(ConfirmedDrift {
+                drift_id: confirmed.drift_id,
+                space_id: confirmed.space_id,
+            }),
+        )
+            .into_response(),
+        Err(err) => super::http::failed(err),
+    }
+}
+
 fn attempt_failed(err: AttemptError) -> Response {
     match err.error {
         ReleaseError::Database(message) => {
@@ -539,6 +621,7 @@ fn job_problem(
         import_id,
         export_id,
         release_id,
+        drift_id: None,
     };
     let mut response = (status, Json(body)).into_response();
     response.headers_mut().insert(
