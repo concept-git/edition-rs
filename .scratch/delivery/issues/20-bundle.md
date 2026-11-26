@@ -4,7 +4,7 @@
 
 **Blocked by:** 08
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] bundle 只有一种格式：清单包含路径、格式、内容哈希和目录位置，字节在对象存储
 - [ ] 向 `authored` 空间导入被拒绝，不创建 Release

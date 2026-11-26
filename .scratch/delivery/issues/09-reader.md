@@ -4,7 +4,7 @@
 
 **Blocked by:** 08
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 创建站点后默认私有，并得到平台主机名
 - [ ] 把一个空间挂到站点上；站点拥有 slug，空间拥有页面路径
