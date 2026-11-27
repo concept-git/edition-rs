@@ -284,6 +284,10 @@ pub struct ScopeSet {
 }
 
 impl ScopeSet {
+    pub fn empty() -> Self {
+        Self { bits: 0 }
+    }
+
     pub fn parse(names: &[String]) -> Result<Self, &'static str> {
         let mut bits = 0u8;
         for name in names {

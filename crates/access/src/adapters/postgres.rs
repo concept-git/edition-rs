@@ -153,7 +153,7 @@ impl AccessStore for PgStore {
         tx: &mut Tx,
         space_id: Uuid,
         page_id: Uuid,
-        user_id: Uuid,
+        user_id: Option<Uuid>,
     ) -> Result<PageLimit, AccessError> {
         let named: Vec<Uuid> = sqlx::query_scalar(
             "SELECT user_id FROM access.page_restrictions WHERE space_id = $1 AND page_id = $2",
@@ -167,7 +167,7 @@ impl AccessStore for PgStore {
             Ok(PageLimit::Open)
         } else {
             Ok(PageLimit::Named {
-                caller_named: named.contains(&user_id),
+                caller_named: user_id.is_some_and(|user_id| named.contains(&user_id)),
             })
         }
     }

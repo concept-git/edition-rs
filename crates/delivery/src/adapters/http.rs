@@ -445,10 +445,7 @@ pub(super) async fn manager(
             "the caller is not allowed to use this site",
         ));
     }
-    if !principal
-        .credential
-        .allows(identity::CommandScope::Delivery)
-    {
+    if !principal.allows_command(identity::CommandScope::Delivery) {
         return Err(problem(
             StatusCode::FORBIDDEN,
             "scope_denied",
@@ -498,6 +495,7 @@ pub(crate) async fn reader(
             kind,
             tenant_id: principal.tenant_id,
             user_id: principal.user_id,
+            space_id: None,
         },
         host,
     ))

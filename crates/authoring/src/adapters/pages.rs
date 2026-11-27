@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use super::Objects;
 use super::http::{
-    STORE, access_failed, authoring_failed, caller, database_problem, idempotency_key,
-    load_granted, open_tenant, problem,
+    STORE, access_failed, api_denied, api_subject, authenticate_tenant, authoring_failed, caller,
+    database_problem, idempotency_key, load_granted, open_tenant, problem,
 };
 use crate::domain::{PageBody, PageFormat, PagePath, Revision};
 use crate::follow::PageSaveHook;
@@ -443,20 +443,61 @@ pub(super) async fn readable(
     space: &str,
     page: &str,
 ) -> Result<(Uuid, Uuid, Uuid, Uuid), Response> {
-    let (tenant_id, user_id) = caller(pool, headers, tenant).await?;
+    let caller = authenticate_tenant(pool, headers, tenant).await?;
     let space_id = parse_id(space, "space id must be a uuid")?;
-    match crate::usecase::read_space(pool, &STORE, tenant_id, space_id).await {
+    let page_id = parse_id(page, "page id must be a uuid")?;
+    if let Some(pinned) = caller.principal.api_space() {
+        match crate::usecase::read_space(pool, &STORE, caller.tenant_id, space_id).await {
+            Ok(_) => {}
+            Err(err) => return Err(authoring_failed(err)),
+        }
+        let subject = api_subject(caller.tenant_id, pinned);
+        if let Err(err) =
+            access::authorize_page(pool, subject, caller.tenant_id, space_id, page_id).await
+        {
+            return Err(match err {
+                access::AccessError::Forbidden => problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "the caller is not allowed to read this page",
+                ),
+                other => access_failed(other),
+            });
+        }
+        if let Err(err) = caller.principal.permit_read(space_id) {
+            return Err(api_denied(err, "this token cannot read this page"));
+        }
+        return Ok((caller.tenant_id, pinned, space_id, page_id));
+    }
+    if !caller
+        .principal
+        .allows_command(identity::CommandScope::Content)
+    {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "this token cannot call content commands",
+        ));
+    }
+    let Some(user_id) = caller.principal.user_id else {
+        return Err(problem(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "bearer token is missing or no longer valid",
+        ));
+    };
+    match crate::usecase::read_space(pool, &STORE, caller.tenant_id, space_id).await {
         Ok(_) => {}
         Err(err) => return Err(authoring_failed(err)),
     }
-    let page_id = parse_id(page, "page id must be a uuid")?;
     let subject = access::Subject {
         kind: access::SubjectKind::Member,
-        tenant_id: Some(tenant_id),
+        tenant_id: Some(caller.tenant_id),
         user_id: Some(user_id),
+        space_id: None,
     };
-    match access::authorize_page(pool, subject, tenant_id, space_id, page_id).await {
-        Ok(()) => Ok((tenant_id, user_id, space_id, page_id)),
+    match access::authorize_page(pool, subject, caller.tenant_id, space_id, page_id).await {
+        Ok(()) => Ok((caller.tenant_id, user_id, space_id, page_id)),
         Err(access::AccessError::Forbidden) => Err(problem(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -474,12 +515,58 @@ pub(super) async fn addressed(
     page: &str,
     write: bool,
 ) -> Result<(Uuid, Uuid, Uuid, Uuid), Response> {
-    let (tenant_id, user_id, space_id) = granted(pool, headers, tenant, space).await?;
+    let caller = authenticate_tenant(pool, headers, tenant).await?;
+    let space_id = parse_id(space, "space id must be a uuid")?;
+    if let Some(pinned) = caller.principal.api_space() {
+        load_space(pool, caller.tenant_id, space_id).await?;
+        let subject = api_subject(caller.tenant_id, pinned);
+        access::authorize_space(pool, subject, caller.tenant_id, space_id)
+            .await
+            .map_err(access_failed)?;
+        caller
+            .principal
+            .permit_write(space_id)
+            .map_err(|err| api_denied(err, "this token cannot change this page"))?;
+        if write {
+            open_tenant(pool, caller.tenant_id).await?;
+        }
+        let page_id = parse_id(page, "page id must be a uuid")?;
+        return Ok((caller.tenant_id, pinned, space_id, page_id));
+    }
+    if !caller
+        .principal
+        .allows_command(identity::CommandScope::Content)
+    {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "this token cannot call content commands",
+        ));
+    }
+    let Some(user_id) = caller.principal.user_id else {
+        return Err(problem(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "bearer token is missing or no longer valid",
+        ));
+    };
+    load_granted(pool, caller.tenant_id, user_id, space_id).await?;
     if write {
-        open_tenant(pool, tenant_id).await?;
+        open_tenant(pool, caller.tenant_id).await?;
     }
     let page_id = parse_id(page, "page id must be a uuid")?;
-    Ok((tenant_id, user_id, space_id, page_id))
+    Ok((caller.tenant_id, user_id, space_id, page_id))
+}
+
+async fn load_space(
+    pool: &chassis::PgPool,
+    tenant_id: Uuid,
+    space_id: Uuid,
+) -> Result<(), Response> {
+    match crate::usecase::read_space(pool, &STORE, tenant_id, space_id).await {
+        Ok(_) => Ok(()),
+        Err(err) => Err(authoring_failed(err)),
+    }
 }
 
 fn parse_id(raw: &str, detail: &'static str) -> Result<Uuid, Response> {

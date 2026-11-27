@@ -247,6 +247,7 @@ fn member(tenant_id: Uuid, user_id: Uuid) -> access::Subject {
         kind: access::SubjectKind::Member,
         tenant_id: Some(tenant_id),
         user_id: Some(user_id),
+        space_id: None,
     }
 }
 

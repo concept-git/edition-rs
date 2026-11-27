@@ -233,6 +233,108 @@ pub enum IssueError {
     ApiCannotIssue,
 }
 
+/// Management commands this bearer may call.
+/// A session may call all of them. A management bearer may call only its scopes.
+/// An API bearer may call none: it does not inherit the issuer's grants.
+pub fn permits_management(bearer: &Bearer, scope: ManagementScope) -> bool {
+    match *bearer {
+        Bearer::Session { .. } => true,
+        Bearer::Management { scopes, .. } => scopes.contains(scope),
+        Bearer::Api { .. } => false,
+    }
+}
+
+/// Why an API capability was refused.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ApiDenial {
+    /// The bearer is not an API credential.
+    NotApi,
+    /// The space is not the one pinned on the token.
+    OtherSpace,
+    /// The token does not carry this capability.
+    MissingScope,
+}
+
+/// An API capability in one space.
+/// Only an API bearer has these, and only inside the space pinned on the token.
+/// A session or management bearer does not gain them from its other grants.
+pub fn permit_api(bearer: &Bearer, space: Uuid, scope: ApiScope) -> Result<(), ApiDenial> {
+    match *bearer {
+        Bearer::Api {
+            space: pinned,
+            scopes,
+            ..
+        } => {
+            if pinned != space {
+                Err(ApiDenial::OtherSpace)
+            } else if scopes.contains(scope) {
+                Ok(())
+            } else {
+                Err(ApiDenial::MissingScope)
+            }
+        }
+        Bearer::Session { .. } | Bearer::Management { .. } => Err(ApiDenial::NotApi),
+    }
+}
+
+/// An API credential that may be stored. It keeps the requested scopes and one
+/// space. It does not keep the issuer's management scopes or other spaces.
+/// `issuer` is recorded so the member can revoke it; the bearer itself has no user.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IssuedApi {
+    pub issuer: Uuid,
+    pub tenant: Uuid,
+    pub space: Uuid,
+    pub scopes: ApiScopes,
+}
+
+/// Issue an API credential pinned to `space`.
+/// A session may issue one. A management bearer may issue one only with the
+/// identity scope. An API bearer cannot. The result does not inherit the
+/// issuer's other grants.
+pub fn issue_api(
+    issuer: &Bearer,
+    space: Uuid,
+    requested: ApiScopes,
+) -> Result<IssuedApi, IssueError> {
+    match *issuer {
+        Bearer::Session { user, tenant } => Ok(IssuedApi {
+            issuer: user,
+            tenant,
+            space,
+            scopes: requested,
+        }),
+        Bearer::Management {
+            user,
+            tenant,
+            scopes,
+            ..
+        } => {
+            if !scopes.contains(ManagementScope::Identity) {
+                return Err(IssueError::WiderThanIssuer);
+            }
+            Ok(IssuedApi {
+                issuer: user,
+                tenant,
+                space,
+                scopes: requested,
+            })
+        }
+        Bearer::Api { .. } => Err(IssueError::ApiCannotIssue),
+    }
+}
+
+/// The bearer an issued API credential becomes. It carries the pin and the
+/// requested scopes, not the issuer.
+pub fn api_bearer(token: Uuid, issued: IssuedApi) -> Bearer {
+    Bearer::Api {
+        token,
+        tenant: issued.tenant,
+        space: issued.space,
+        scopes: issued.scopes,
+    }
+}
+
 /// Issue a management credential for the member the issuer represents.
 /// The requested scopes must be a subset of the issuer's authority.
 /// An API bearer cannot issue one.
@@ -281,6 +383,7 @@ pub enum RevokeError {
     NotTheMember,
     AlreadyRevoked,
     NotManagement,
+    NotApi,
 }
 
 /// Mark a management credential revoked. The record stays; only `revoked` changes.
@@ -291,6 +394,38 @@ pub fn revoke(
 ) -> Result<StoredCredential, RevokeError> {
     if credential.kind != Kind::Management {
         return Err(RevokeError::NotManagement);
+    }
+    let (actor_user, actor_tenant, allowed) = match *actor {
+        Bearer::Session { user, tenant } => (user, tenant, true),
+        Bearer::Management {
+            user,
+            tenant,
+            scopes,
+            ..
+        } => (user, tenant, scopes.contains(ManagementScope::Identity)),
+        Bearer::Api { .. } => return Err(RevokeError::NotTheMember),
+    };
+    if !allowed || actor_tenant != credential.tenant || credential.user != Some(actor_user) {
+        return Err(RevokeError::NotTheMember);
+    }
+    if credential.revoked {
+        return Err(RevokeError::AlreadyRevoked);
+    }
+    Ok(StoredCredential {
+        revoked: true,
+        ..credential
+    })
+}
+
+/// Mark an API credential revoked. The record stays; only `revoked` changes.
+/// The actor must be the member who issued it. A management actor also needs
+/// the identity scope. An API bearer cannot revoke one.
+pub fn revoke_api(
+    actor: &Bearer,
+    credential: StoredCredential,
+) -> Result<StoredCredential, RevokeError> {
+    if credential.kind != Kind::Api {
+        return Err(RevokeError::NotApi);
     }
     let (actor_user, actor_tenant, allowed) = match *actor {
         Bearer::Session { user, tenant } => (user, tenant, true),
@@ -502,6 +637,85 @@ mod tests {
                 Anonymize::RevokeManagement { token: id(2) },
                 Anonymize::ClearApiIssuer { token: id(5) },
             ]
+        );
+    }
+
+    #[test]
+    fn an_api_token_does_not_inherit_the_issuer_grants() {
+        let user = id(1);
+        let tenant = id(2);
+        let space = id(3);
+        let other = id(4);
+        let session = Bearer::Session { user, tenant };
+        let requested = ApiScopes::parse(["write"]).unwrap();
+        let issued = issue_api(&session, space, requested).unwrap();
+        assert_eq!(issued.issuer, user);
+        assert_eq!(issued.tenant, tenant);
+        assert_eq!(issued.space, space);
+        assert_eq!(issued.scopes.names(), vec!["write"]);
+
+        let bearer = api_bearer(id(5), issued);
+        assert!(permits_management(&session, ManagementScope::Identity));
+        assert!(permits_management(&session, ManagementScope::Content));
+        assert!(permits_management(&session, ManagementScope::Release));
+        assert!(permits_management(&session, ManagementScope::Delivery));
+        assert!(permits_management(&session, ManagementScope::Audit));
+        assert!(!permits_management(&bearer, ManagementScope::Identity));
+        assert!(!permits_management(&bearer, ManagementScope::Content));
+        assert!(!permits_management(&bearer, ManagementScope::Release));
+        assert!(!permits_management(&bearer, ManagementScope::Delivery));
+        assert!(!permits_management(&bearer, ManagementScope::Audit));
+        assert!(permit_api(&bearer, space, ApiScope::Write).is_ok());
+        assert_eq!(
+            permit_api(&bearer, other, ApiScope::Write).unwrap_err(),
+            ApiDenial::OtherSpace
+        );
+        assert_eq!(
+            permit_api(&bearer, space, ApiScope::Read).unwrap_err(),
+            ApiDenial::MissingScope
+        );
+        assert_eq!(
+            permit_api(&bearer, space, ApiScope::Publish).unwrap_err(),
+            ApiDenial::MissingScope
+        );
+        assert_eq!(
+            permit_api(&session, space, ApiScope::Write).unwrap_err(),
+            ApiDenial::NotApi
+        );
+
+        let content = Bearer::Management {
+            token: id(6),
+            user,
+            tenant,
+            scopes: scopes(&["content"]),
+        };
+        assert_eq!(
+            issue_api(&content, space, requested).unwrap_err(),
+            IssueError::WiderThanIssuer
+        );
+        assert_eq!(
+            issue_api(&bearer, space, requested).unwrap_err(),
+            IssueError::ApiCannotIssue
+        );
+
+        let stored = StoredCredential {
+            kind: Kind::Api,
+            token: id(5),
+            tenant,
+            user: Some(user),
+            space: Some(space),
+            revoked: false,
+        };
+        let revoked = revoke_api(&session, stored).unwrap();
+        assert!(revoked.revoked);
+        assert_eq!(revoked.space, Some(space));
+        assert_eq!(
+            revoke_api(&bearer, stored).unwrap_err(),
+            RevokeError::NotTheMember
+        );
+        assert_eq!(
+            revoke_api(&content, stored).unwrap_err(),
+            RevokeError::NotTheMember
         );
     }
 }

@@ -88,11 +88,73 @@ pub struct Principal {
     pub tenant_id: Option<Uuid>,
     pub user_id: Option<Uuid>,
     pub credential: Credential,
-    /// Set when this caller is a management credential. Sessions leave it empty.
+    /// Set when this caller is a stored credential. Sessions leave it empty.
     pub credential_id: Option<Uuid>,
+    /// Set when this caller is `credential::Bearer::Api`. Sessions and management
+    /// credentials leave it empty. An API bearer does not carry a user id.
+    pub api: Option<credential::Bearer>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ApiDenial {
+    OtherSpace,
+    MissingScope,
+}
+
+impl Principal {
+    pub fn api_space(&self) -> Option<Uuid> {
+        match self.api {
+            Some(credential::Bearer::Api { space, .. }) => Some(space),
+            _ => None,
+        }
+    }
+
+    /// Management commands. An API bearer is refused here: it does not inherit
+    /// the issuer's grants. The machine carrier is only for management scopes.
+    pub fn allows_command(&self, scope: CommandScope) -> bool {
+        if let Some(bearer) = &self.api {
+            return credential::permits_management(bearer, management_scope(scope));
+        }
+        self.credential.allows(scope)
+    }
+
+    pub fn permit_read(&self, space: Uuid) -> Result<(), ApiDenial> {
+        self.permit(space, credential::ApiScope::Read)
+    }
+
+    pub fn permit_write(&self, space: Uuid) -> Result<(), ApiDenial> {
+        self.permit(space, credential::ApiScope::Write)
+    }
+
+    pub fn permit_publish(&self, space: Uuid) -> Result<(), ApiDenial> {
+        self.permit(space, credential::ApiScope::Publish)
+    }
+
+    fn permit(&self, space: Uuid, scope: credential::ApiScope) -> Result<(), ApiDenial> {
+        let Some(bearer) = self.api else {
+            return Err(ApiDenial::MissingScope);
+        };
+        credential::permit_api(&bearer, space, scope).map_err(|err| match err {
+            credential::ApiDenial::OtherSpace => ApiDenial::OtherSpace,
+            credential::ApiDenial::MissingScope | credential::ApiDenial::NotApi => {
+                ApiDenial::MissingScope
+            }
+        })
+    }
+}
+
+fn management_scope(scope: CommandScope) -> credential::ManagementScope {
+    match scope {
+        CommandScope::Identity => credential::ManagementScope::Identity,
+        CommandScope::Content => credential::ManagementScope::Content,
+        CommandScope::Release => credential::ManagementScope::Release,
+        CommandScope::Delivery => credential::ManagementScope::Delivery,
+        CommandScope::Audit => credential::ManagementScope::Audit,
+    }
 }
 
 /// A member session clears every scope. A management credential must carry `scope`.
+/// An API bearer does not inherit those scopes.
 pub fn require_scope(
     principal: &Principal,
     scope: CommandScope,
@@ -100,12 +162,15 @@ pub fn require_scope(
     if principal.kind != PrincipalKind::Member {
         return Err(SessionError::Unauthenticated);
     }
-    let (Some(tenant_id), Some(user_id)) = (principal.tenant_id, principal.user_id) else {
+    let Some(tenant_id) = principal.tenant_id else {
         return Err(SessionError::Unauthenticated);
     };
-    if !principal.credential.allows(scope) {
+    if !principal.allows_command(scope) {
         return Err(SessionError::InsufficientScope);
     }
+    let Some(user_id) = principal.user_id else {
+        return Err(SessionError::Unauthenticated);
+    };
     Ok((tenant_id, user_id))
 }
 
@@ -298,6 +363,24 @@ pub trait IdentityStore {
         tx: &mut Tx,
         token_id: Uuid,
     ) -> Result<bool, SessionError>;
+
+    async fn insert_api_credential(
+        &self,
+        tx: &mut Tx,
+        credential: &NewApiCredential<'_>,
+    ) -> Result<(), SessionError>;
+
+    async fn find_api_credential(
+        &self,
+        pool: &chassis::PgPool,
+        token_hash: &[u8],
+    ) -> Result<Option<ApiCredentialRecord>, SessionError>;
+
+    async fn list_api_credentials(
+        &self,
+        tx: &mut Tx,
+        user_id: Uuid,
+    ) -> Result<Vec<ApiCredentialMeta>, SessionError>;
 }
 
 pub struct NewManagementCredential<'a> {
@@ -329,6 +412,49 @@ pub struct CredentialRow {
     pub space_id: Option<Uuid>,
     pub kind: String,
     pub revoked: bool,
+}
+
+pub struct NewApiCredential<'a> {
+    pub token_id: Uuid,
+    pub tenant_id: Uuid,
+    pub user_id: Uuid,
+    pub space_id: Uuid,
+    pub name: &'a str,
+    pub token_hash: &'a [u8],
+    pub scopes: &'a [String],
+}
+
+pub struct ApiCredentialRecord {
+    pub token_id: Uuid,
+    pub tenant_id: Uuid,
+    pub space_id: Uuid,
+    pub scopes: Vec<String>,
+}
+
+pub struct ApiCredentialMeta {
+    pub token_id: Uuid,
+    pub name: String,
+    pub space_id: Uuid,
+    pub scopes: Vec<String>,
+    pub revoked: bool,
+}
+
+pub struct IssueApiToken {
+    pub idempotency_key: String,
+    pub issuer: credential::Bearer,
+    pub name: String,
+    pub space_id: Uuid,
+    pub scopes: credential::ApiScopes,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct IssuedApiToken {
+    pub token: String,
+    pub token_id: Uuid,
+    pub tenant_id: Uuid,
+    pub space_id: Uuid,
+    pub name: String,
+    pub scopes: Vec<String>,
 }
 
 pub struct IssueManagementToken {
@@ -637,6 +763,7 @@ pub async fn authenticate(
             user_id: Some(session.user_id),
             credential: Credential::Session,
             credential_id: None,
+            api: None,
         });
     }
     let hash = bearer::hash(token.as_bytes());
@@ -651,6 +778,23 @@ pub async fn authenticate(
             user_id: Some(found.user_id),
             credential: Credential::Machine(scopes),
             credential_id: Some(found.token_id),
+            api: None,
+        });
+    }
+    if let Some(found) = store.find_api_credential(pool, hash.as_bytes()).await? {
+        let scopes = api_scopes(&found.scopes)?;
+        return Ok(Principal {
+            kind: PrincipalKind::Member,
+            tenant_id: Some(found.tenant_id),
+            user_id: None,
+            credential: Credential::Machine(ScopeSet::empty()),
+            credential_id: Some(found.token_id),
+            api: Some(credential::Bearer::Api {
+                token: found.token_id,
+                tenant: found.tenant_id,
+                space: found.space_id,
+                scopes,
+            }),
         });
     }
     if store
@@ -663,6 +807,7 @@ pub async fn authenticate(
             user_id: None,
             credential: Credential::Session,
             credential_id: None,
+            api: None,
         });
     }
     Err(SessionError::Unauthenticated)
@@ -756,6 +901,121 @@ pub async fn issue_management_token(
         .map_err(idem)?;
     tx.commit().await.map_err(db)?;
     Ok(issued)
+}
+
+pub async fn issue_api_token(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    cmd: IssueApiToken,
+) -> Result<IssuedApiToken, SessionError> {
+    let grant = credential::issue_api(&cmd.issuer, cmd.space_id, cmd.scopes)
+        .map_err(|_| SessionError::InsufficientScope)?;
+    let fingerprint = api_fingerprint(&cmd.name, grant.space, grant.scopes);
+    let mut tx = chassis::begin(pool, grant.tenant).await.map_err(db)?;
+    store
+        .lock_scope(
+            &mut tx,
+            &format!("api-token\n{}\n{}", grant.tenant, cmd.idempotency_key),
+        )
+        .await?;
+    if let Some(existing) = stored_api_token(&mut tx, &cmd.idempotency_key, &fingerprint).await? {
+        tx.commit().await.map_err(db)?;
+        return Ok(existing);
+    }
+    ensure_open(store, &mut tx, grant.tenant).await?;
+    if store.find_account(&mut tx, grant.issuer).await?.is_none() {
+        return Err(SessionError::Unauthenticated);
+    }
+    let token = new_token();
+    let token_id = Uuid::now_v7();
+    let scopes: Vec<String> = grant
+        .scopes
+        .names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let hash = bearer::hash(token.as_bytes());
+    store
+        .insert_api_credential(
+            &mut tx,
+            &NewApiCredential {
+                token_id,
+                tenant_id: grant.tenant,
+                user_id: grant.issuer,
+                space_id: grant.space,
+                name: &cmd.name,
+                token_hash: hash.as_bytes(),
+                scopes: &scopes,
+            },
+        )
+        .await?;
+    let issued = IssuedApiToken {
+        token,
+        token_id,
+        tenant_id: grant.tenant,
+        space_id: grant.space,
+        name: cmd.name,
+        scopes,
+    };
+    let body = serde_json::to_vec(&issued).map_err(db)?;
+    chassis::store_idempotency(&mut tx, &cmd.idempotency_key, &fingerprint, &body)
+        .await
+        .map_err(idem)?;
+    tx.commit().await.map_err(db)?;
+    Ok(issued)
+}
+
+pub async fn list_api_tokens(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Result<Vec<ApiCredentialMeta>, SessionError> {
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    let tokens = store.list_api_credentials(&mut tx, user_id).await?;
+    tx.commit().await.map_err(db)?;
+    Ok(tokens)
+}
+
+pub async fn revoke_api_token(
+    pool: &chassis::PgPool,
+    store: &impl IdentityStore,
+    issuer: credential::Bearer,
+    token_id: Uuid,
+    idempotency_key: &str,
+) -> Result<(), SessionError> {
+    let tenant_id = match issuer {
+        credential::Bearer::Session { tenant, .. }
+        | credential::Bearer::Management { tenant, .. } => tenant,
+        credential::Bearer::Api { .. } => return Err(SessionError::NotFound),
+    };
+    let fingerprint = api_revoke_fingerprint(token_id);
+    let mut tx = chassis::begin(pool, tenant_id).await.map_err(db)?;
+    store
+        .lock_scope(
+            &mut tx,
+            &format!("api-revoke\n{tenant_id}\n{idempotency_key}"),
+        )
+        .await?;
+    if stored_revoke(&mut tx, idempotency_key, &fingerprint).await? {
+        tx.commit().await.map_err(db)?;
+        return Ok(());
+    }
+    ensure_open(store, &mut tx, tenant_id).await?;
+    let Some(row) = store.find_credential(&mut tx, token_id).await? else {
+        return Err(SessionError::NotFound);
+    };
+    let stored = stored_credential(&row)?;
+    credential::revoke_api(&issuer, stored).map_err(|_| SessionError::NotFound)?;
+    let revoked = store.mark_credential_revoked(&mut tx, token_id).await?;
+    if !revoked {
+        return Err(SessionError::NotFound);
+    }
+    chassis::store_idempotency(&mut tx, idempotency_key, &fingerprint, b"revoked")
+        .await
+        .map_err(idem)?;
+    tx.commit().await.map_err(db)?;
+    Ok(())
 }
 
 pub async fn list_management_tokens(
@@ -1072,6 +1332,48 @@ async fn stored_revoke(tx: &mut Tx, key: &str, fingerprint: &[u8]) -> Result<boo
         chassis::Idempotency::New => Ok(false),
         chassis::Idempotency::Replay(_) => Ok(true),
     }
+}
+
+fn api_fingerprint(name: &str, space_id: Uuid, scopes: credential::ApiScopes) -> [u8; 32] {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "op": "issue_api_token",
+        "name": name,
+        "space_id": space_id,
+        "scopes": scopes.names(),
+    }))
+    .expect("fingerprint json");
+    sha256(&body)
+}
+
+fn api_revoke_fingerprint(token_id: Uuid) -> [u8; 32] {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "op": "revoke_api_token",
+        "token_id": token_id,
+    }))
+    .expect("fingerprint json");
+    sha256(&body)
+}
+
+async fn stored_api_token(
+    tx: &mut Tx,
+    key: &str,
+    fingerprint: &[u8],
+) -> Result<Option<IssuedApiToken>, SessionError> {
+    match chassis::lookup_idempotency(tx, key, fingerprint)
+        .await
+        .map_err(idem)?
+    {
+        chassis::Idempotency::New => Ok(None),
+        chassis::Idempotency::Replay(body) => {
+            let issued = serde_json::from_slice(&body).map_err(db)?;
+            Ok(Some(issued))
+        }
+    }
+}
+
+fn api_scopes(names: &[String]) -> Result<credential::ApiScopes, SessionError> {
+    credential::ApiScopes::parse(names.iter().map(String::as_str))
+        .map_err(|err| SessionError::Database(format!("api scopes are invalid: {}", err.as_str())))
 }
 
 fn token_fingerprint(scopes: credential::ManagementScopes) -> [u8; 32] {

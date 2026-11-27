@@ -521,16 +521,53 @@ pub(super) async fn prepare(
     space: &str,
     write: bool,
 ) -> Result<(Uuid, Uuid), Response> {
-    let (tenant_id, user_id) = caller(pool, headers, tenant).await?;
+    let (tenant_id, principal) = principal(pool, headers, tenant).await?;
     let space_id = parse_id(space, "space id must be a uuid")?;
     match authoring::load_space(pool, tenant_id, space_id).await {
         Ok(_) => {}
         Err(err) => return Err(read_failed(err)),
     }
+    if let Some(pinned) = principal.api_space() {
+        let subject = access::Subject {
+            kind: access::SubjectKind::Api,
+            tenant_id: Some(tenant_id),
+            user_id: None,
+            space_id: Some(pinned),
+        };
+        if let Err(err) = access::authorize_space(pool, subject, tenant_id, space_id).await {
+            return Err(access_failed(err));
+        }
+        if let Err(err) = principal.permit_publish(space_id) {
+            return Err(match err {
+                identity::ApiDenial::OtherSpace => problem(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "the caller is not allowed to use this space",
+                ),
+                identity::ApiDenial::MissingScope => problem(
+                    StatusCode::FORBIDDEN,
+                    "scope_denied",
+                    "this token cannot publish this space",
+                ),
+            });
+        }
+        if write {
+            open_tenant(pool, tenant_id).await?;
+        }
+        return Ok((tenant_id, space_id));
+    }
+    let Some(user_id) = principal.user_id else {
+        return Err(problem(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "bearer token is missing or no longer valid",
+        ));
+    };
     let subject = access::Subject {
         kind: access::SubjectKind::Member,
         tenant_id: Some(tenant_id),
         user_id: Some(user_id),
+        space_id: None,
     };
     if let Err(err) = access::authorize_space(pool, subject, tenant_id, space_id).await {
         return Err(access_failed(err));
@@ -637,11 +674,11 @@ fn discard_body(discarded: Discarded) -> DiscardBody {
     }
 }
 
-async fn caller(
+async fn principal(
     pool: &chassis::PgPool,
     headers: &HeaderMap,
     tenant: &str,
-) -> Result<(Uuid, Uuid), Response> {
+) -> Result<(Uuid, identity::Principal), Response> {
     let Some(token) = bearer(headers) else {
         return Err(problem(
             StatusCode::UNAUTHORIZED,
@@ -667,14 +704,7 @@ async fn caller(
             "the caller is not allowed to use this space",
         ));
     }
-    let Some(user_id) = principal.user_id else {
-        return Err(problem(
-            StatusCode::UNAUTHORIZED,
-            "unauthenticated",
-            "bearer token is missing or no longer valid",
-        ));
-    };
-    Ok((tenant_id, user_id))
+    Ok((tenant_id, principal))
 }
 
 pub(super) fn idempotency_key(headers: &HeaderMap) -> Result<String, Response> {

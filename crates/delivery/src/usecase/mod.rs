@@ -227,6 +227,7 @@ pub async fn open_reader_session(
         kind: access::SubjectKind::Member,
         tenant_id: Some(site.tenant_id),
         user_id: Some(member.user_id),
+        space_id: None,
     };
     access::authorize_site(pool, subject, site.tenant_id, site.site_id)
         .await

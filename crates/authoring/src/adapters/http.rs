@@ -300,11 +300,16 @@ async fn modify_space(
     }
 }
 
-pub(super) async fn caller(
+pub(super) struct TenantCaller {
+    pub tenant_id: Uuid,
+    pub principal: identity::Principal,
+}
+
+pub(super) async fn authenticate_tenant(
     pool: &chassis::PgPool,
     headers: &HeaderMap,
     tenant: &str,
-) -> Result<(Uuid, Uuid), Response> {
+) -> Result<TenantCaller, Response> {
     let Some(token) = bearer(headers) else {
         return Err(problem(
             StatusCode::UNAUTHORIZED,
@@ -330,21 +335,56 @@ pub(super) async fn caller(
             "the caller is not allowed to use this space",
         ));
     }
-    if !principal.credential.allows(identity::CommandScope::Content) {
+    Ok(TenantCaller {
+        tenant_id,
+        principal,
+    })
+}
+
+pub(super) fn api_subject(tenant_id: Uuid, pinned: Uuid) -> access::Subject {
+    access::Subject {
+        kind: access::SubjectKind::Api,
+        tenant_id: Some(tenant_id),
+        user_id: None,
+        space_id: Some(pinned),
+    }
+}
+
+pub(super) fn api_denied(err: identity::ApiDenial, detail: &'static str) -> Response {
+    match err {
+        identity::ApiDenial::OtherSpace => problem(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the caller is not allowed to use this space",
+        ),
+        identity::ApiDenial::MissingScope => problem(StatusCode::FORBIDDEN, "scope_denied", detail),
+    }
+}
+
+pub(super) async fn caller(
+    pool: &chassis::PgPool,
+    headers: &HeaderMap,
+    tenant: &str,
+) -> Result<(Uuid, Uuid), Response> {
+    let caller = authenticate_tenant(pool, headers, tenant).await?;
+    if !caller
+        .principal
+        .allows_command(identity::CommandScope::Content)
+    {
         return Err(problem(
             StatusCode::FORBIDDEN,
             "scope_denied",
             "this token cannot call content commands",
         ));
     }
-    let Some(user_id) = principal.user_id else {
+    let Some(user_id) = caller.principal.user_id else {
         return Err(problem(
             StatusCode::UNAUTHORIZED,
             "unauthenticated",
             "bearer token is missing or no longer valid",
         ));
     };
-    Ok((tenant_id, user_id))
+    Ok((caller.tenant_id, user_id))
 }
 
 pub(super) async fn load_granted(
@@ -361,6 +401,7 @@ pub(super) async fn load_granted(
         kind: access::SubjectKind::Member,
         tenant_id: Some(tenant_id),
         user_id: Some(user_id),
+        space_id: None,
     };
     match access::authorize_space(pool, subject, tenant_id, space_id).await {
         Ok(()) => Ok(space),

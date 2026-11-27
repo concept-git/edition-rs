@@ -30,6 +30,8 @@ pub struct Subject {
     pub kind: SubjectKind,
     pub tenant_id: Option<Uuid>,
     pub user_id: Option<Uuid>,
+    /// Set for an API token. It is the only space that token may use.
+    pub space_id: Option<Uuid>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -119,7 +121,7 @@ pub trait AccessStore {
         tx: &mut Tx,
         space_id: Uuid,
         page_id: Uuid,
-        user_id: Uuid,
+        user_id: Option<Uuid>,
     ) -> Result<PageLimit, AccessError>;
 
     async fn replace_restriction(
@@ -143,20 +145,30 @@ pub async fn authorize_space(
     path_tenant: Uuid,
     space_id: Uuid,
 ) -> Result<(), AccessError> {
-    let tenant_matches =
-        subject.kind == SubjectKind::Member && subject.tenant_id == Some(path_tenant);
-    let member_grant = if tenant_matches {
-        let Some(user_id) = subject.user_id else {
-            return deny();
-        };
-        let mut tx = chassis::begin(pool, path_tenant).await.map_err(db)?;
-        let granted = store.has_grant(&mut tx, space_id, user_id).await?;
-        tx.commit().await.map_err(db)?;
-        granted
-    } else {
-        false
+    let (tenant_matches, space_allowed) = match subject.kind {
+        SubjectKind::Api => {
+            let tenant_matches = subject.tenant_id == Some(path_tenant);
+            let pinned = subject.user_id.is_none() && subject.space_id == Some(space_id);
+            (tenant_matches, pinned)
+        }
+        SubjectKind::Member => {
+            let tenant_matches = subject.tenant_id == Some(path_tenant);
+            let granted = if tenant_matches {
+                let Some(user_id) = subject.user_id else {
+                    return deny();
+                };
+                let mut tx = chassis::begin(pool, path_tenant).await.map_err(db)?;
+                let granted = store.has_grant(&mut tx, space_id, user_id).await?;
+                tx.commit().await.map_err(db)?;
+                granted
+            } else {
+                false
+            };
+            (tenant_matches, granted)
+        }
+        SubjectKind::Operator => (false, false),
     };
-    match crate::domain::decide(subject.kind, tenant_matches, member_grant) {
+    match crate::domain::decide(subject.kind, tenant_matches, space_allowed) {
         Decision::Allow => Ok(()),
         Decision::Deny => deny(),
     }
@@ -324,23 +336,40 @@ pub async fn authorize_page(
     space_id: Uuid,
     page_id: Uuid,
 ) -> Result<(), AccessError> {
-    let tenant_matches =
-        subject.kind == SubjectKind::Member && subject.tenant_id == Some(path_tenant);
-    let (member_grant, limit) = if tenant_matches {
-        let Some(user_id) = subject.user_id else {
-            return deny();
-        };
-        let mut tx = chassis::begin(pool, path_tenant).await.map_err(db)?;
-        let member_grant = store.has_grant(&mut tx, space_id, user_id).await?;
-        let limit = store
-            .page_limit(&mut tx, space_id, page_id, user_id)
-            .await?;
-        tx.commit().await.map_err(db)?;
-        (member_grant, limit)
-    } else {
-        (false, PageLimit::Open)
+    let (tenant_matches, space_allowed, limit) = match subject.kind {
+        SubjectKind::Api => {
+            let tenant_matches = subject.tenant_id == Some(path_tenant);
+            let pinned = subject.user_id.is_none() && subject.space_id == Some(space_id);
+            let limit = if tenant_matches && pinned {
+                let mut tx = chassis::begin(pool, path_tenant).await.map_err(db)?;
+                let limit = store.page_limit(&mut tx, space_id, page_id, None).await?;
+                tx.commit().await.map_err(db)?;
+                limit
+            } else {
+                PageLimit::Open
+            };
+            (tenant_matches, pinned, limit)
+        }
+        SubjectKind::Member => {
+            let tenant_matches = subject.tenant_id == Some(path_tenant);
+            if tenant_matches {
+                let Some(user_id) = subject.user_id else {
+                    return deny();
+                };
+                let mut tx = chassis::begin(pool, path_tenant).await.map_err(db)?;
+                let member_grant = store.has_grant(&mut tx, space_id, user_id).await?;
+                let limit = store
+                    .page_limit(&mut tx, space_id, page_id, Some(user_id))
+                    .await?;
+                tx.commit().await.map_err(db)?;
+                (tenant_matches, member_grant, limit)
+            } else {
+                (false, false, PageLimit::Open)
+            }
+        }
+        SubjectKind::Operator => (false, false, PageLimit::Open),
     };
-    match crate::domain::decide_page(subject.kind, tenant_matches, member_grant, limit) {
+    match crate::domain::decide_page(subject.kind, tenant_matches, space_allowed, limit) {
         Decision::Allow => Ok(()),
         Decision::Deny => deny(),
     }

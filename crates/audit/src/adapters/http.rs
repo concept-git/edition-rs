@@ -320,7 +320,7 @@ async fn member(
             "the caller is not a member of this tenant",
         ));
     }
-    if !principal.credential.allows(identity::CommandScope::Audit) {
+    if !principal.allows_command(identity::CommandScope::Audit) {
         return Err(problem(
             StatusCode::FORBIDDEN,
             "scope_denied",

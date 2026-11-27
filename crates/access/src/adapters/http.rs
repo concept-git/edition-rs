@@ -142,6 +142,13 @@ async fn grant_member(
             "tenant id must be a uuid",
         );
     };
+    if !principal.allows_command(identity::CommandScope::Identity) {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "this token cannot call identity commands",
+        );
+    }
     let Some(actor_id) = member_of(&principal, tenant_id) else {
         return problem(
             StatusCode::FORBIDDEN,
@@ -149,16 +156,6 @@ async fn grant_member(
             "the caller is not allowed to use this space",
         );
     };
-    if !principal
-        .credential
-        .allows(identity::CommandScope::Identity)
-    {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "scope_denied",
-            "this token cannot call identity commands",
-        );
-    }
     if let Err(err) = identity::require_open_tenant(&pool, tenant_id).await {
         return identity_failed(err);
     }
@@ -261,6 +258,13 @@ async fn grant_site(
             "tenant id must be a uuid",
         );
     };
+    if !principal.allows_command(identity::CommandScope::Identity) {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "this token cannot call identity commands",
+        );
+    }
     let Some(actor_id) = member_of(&principal, tenant_id) else {
         return problem(
             StatusCode::FORBIDDEN,
@@ -268,16 +272,6 @@ async fn grant_site(
             "the caller is not allowed to use this site",
         );
     };
-    if !principal
-        .credential
-        .allows(identity::CommandScope::Identity)
-    {
-        return problem(
-            StatusCode::FORBIDDEN,
-            "scope_denied",
-            "this token cannot call identity commands",
-        );
-    }
     if let Err(err) = identity::require_open_tenant(&pool, tenant_id).await {
         return identity_failed(err);
     }

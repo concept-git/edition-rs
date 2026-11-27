@@ -3,8 +3,9 @@ use uuid::Uuid;
 
 use crate::domain::{FailureCount, Role, TenantAccess};
 use crate::usecase::{
-    Account, CredentialRow, Credentials, IdentityStore, InvitationRecord, InviteError, InviteStore,
-    LockedUser, ManagementCredentialMeta, ManagementCredentialRecord, MemberView, NewInvitation,
+    Account, ApiCredentialMeta, ApiCredentialRecord, CredentialRow, Credentials, IdentityStore,
+    InvitationRecord, InviteError, InviteStore, LockedUser, ManagementCredentialMeta,
+    ManagementCredentialRecord, MemberView, NewApiCredential, NewInvitation,
     NewManagementCredential, NewSession, NewUser, SessionError, SessionRecord, TenantState, Tx,
 };
 
@@ -449,6 +450,92 @@ impl IdentityStore for PgStore {
                 revoked,
             },
         ))
+    }
+
+    async fn insert_api_credential(
+        &self,
+        tx: &mut Tx,
+        credential: &NewApiCredential<'_>,
+    ) -> Result<(), SessionError> {
+        sqlx::query(
+            "INSERT INTO identity.credentials
+                (token_id, tenant_id, user_id, space_id, kind, token_hash, scopes, name)
+             VALUES ($1, $2, $3, $4, 'api', $5, $6, $7)",
+        )
+        .bind(credential.token_id)
+        .bind(credential.tenant_id)
+        .bind(credential.user_id)
+        .bind(credential.space_id)
+        .bind(credential.token_hash)
+        .bind(credential.scopes)
+        .bind(credential.name)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn find_api_credential(
+        &self,
+        pool: &chassis::PgPool,
+        token_hash: &[u8],
+    ) -> Result<Option<ApiCredentialRecord>, SessionError> {
+        let mut tx = pool.begin().await.map_err(db)?;
+        sqlx::query("SELECT set_config('app.token_hash', $1, true)")
+            .bind(hex_encode(token_hash))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+        let row: Option<(Uuid, Uuid, Uuid, Vec<String>)> = sqlx::query_as(
+            "SELECT token_id, tenant_id, space_id, scopes
+             FROM identity.credentials
+             WHERE token_hash = $1
+               AND kind = 'api'
+               AND revoked_at IS NULL
+               AND space_id IS NOT NULL",
+        )
+        .bind(token_hash)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(row.map(
+            |(token_id, tenant_id, space_id, scopes)| ApiCredentialRecord {
+                token_id,
+                tenant_id,
+                space_id,
+                scopes,
+            },
+        ))
+    }
+
+    async fn list_api_credentials(
+        &self,
+        tx: &mut Tx,
+        user_id: Uuid,
+    ) -> Result<Vec<ApiCredentialMeta>, SessionError> {
+        let rows: Vec<(Uuid, String, Uuid, Vec<String>, bool)> = sqlx::query_as(
+            "SELECT token_id, name, space_id, scopes, revoked_at IS NOT NULL
+             FROM identity.credentials
+             WHERE kind = 'api' AND user_id = $1
+             ORDER BY created_at, token_id",
+        )
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(token_id, name, space_id, scopes, revoked)| ApiCredentialMeta {
+                    token_id,
+                    name,
+                    space_id,
+                    scopes,
+                    revoked,
+                },
+            )
+            .collect())
     }
 
     async fn mark_credential_revoked(

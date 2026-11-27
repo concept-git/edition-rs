@@ -48,7 +48,7 @@ pub fn openapi_json() -> String {
     info(
         title = "Identity",
         version = "0.1.0",
-        description = "Register a tenant owner, add a member, sign in, freeze a tenant, invite people onto a team, and issue a revocable management token."
+        description = "Register a tenant owner, add a member, sign in, freeze a tenant, invite people onto a team, and issue a revocable management or API token."
     ),
     paths(
         register,
@@ -63,6 +63,9 @@ pub fn openapi_json() -> String {
         super::token_http::issue_token,
         super::token_http::list_tokens,
         super::token_http::revoke_token,
+        super::token_http::issue_api_token,
+        super::token_http::list_api_tokens,
+        super::token_http::revoke_api_token,
         super::team_http::create_team,
         super::team_http::list_members,
         super::team_http::join_team,
@@ -95,14 +98,18 @@ pub fn openapi_json() -> String {
         super::token_http::IssueTokenBody,
         super::token_http::TokenBody,
         super::token_http::TokenMetaBody,
-        super::token_http::TokenListBody
+        super::token_http::TokenListBody,
+        super::token_http::IssueApiBody,
+        super::token_http::ApiTokenBody,
+        super::token_http::ApiTokenMetaBody,
+        super::token_http::ApiTokenListBody
     )),
     tags(
         (name = "auth", description = "Registration and session"),
         (name = "tenants", description = "Tenant members and freeze"),
         (name = "teams", description = "Teams, membership, and ownership"),
         (name = "invitations", description = "Invite a person onto a team"),
-        (name = "tokens", description = "Revocable management tokens")
+        (name = "tokens", description = "Revocable management and API tokens")
     )
 )]
 struct ApiDoc;
@@ -432,10 +439,7 @@ async fn create_member(
     let Some(actor_id) = principal.user_id else {
         return failure(SessionError::Unauthenticated);
     };
-    if !principal
-        .credential
-        .allows(crate::domain::CommandScope::Identity)
-    {
+    if !principal.allows_command(crate::domain::CommandScope::Identity) {
         return failure(SessionError::InsufficientScope);
     }
     let key = match idempotency_key(&headers) {

@@ -230,6 +230,7 @@ async fn authorize(
         kind: access::SubjectKind::Member,
         tenant_id: Some(tenant_id),
         user_id: Some(actor_id),
+        space_id: None,
     };
     access::authorize_site(pool, actor, tenant_id, site_id)
         .await
