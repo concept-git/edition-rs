@@ -490,6 +490,7 @@ pub async fn delete_user(
     let Some(email) = invites.user_email(&mut tx, cmd.user_id).await? else {
         return Err(InviteError::UserNotFound);
     };
+    erase_credentials(&mut tx, identities, cmd.user_id).await?;
     invites.delete_user(&mut tx, cmd.user_id).await?;
     let erased = serde_json::to_vec(&serde_json::json!({
         "user_id": cmd.user_id,
@@ -507,6 +508,64 @@ pub async fn delete_user(
     )
     .await?;
     tx.commit().await.map_err(db)?;
+    Ok(())
+}
+
+async fn erase_credentials(
+    tx: &mut Tx,
+    identities: &impl IdentityStore,
+    user_id: Uuid,
+) -> Result<(), InviteError> {
+    let held = identities
+        .credentials_for_member(tx, user_id)
+        .await
+        .map_err(session_err)?;
+    let stored = held
+        .iter()
+        .map(|row| super::stored_credential(&row.credential))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(session_err)?;
+    let steps = credential::anonymize(user_id, &stored);
+    if steps.is_empty() {
+        return Ok(());
+    }
+    let mut revoked = Vec::new();
+    let mut cleared = Vec::new();
+    for step in steps {
+        match step {
+            credential::Anonymize::RevokeManagement { token } => {
+                let revoked_row = identities
+                    .mark_credential_revoked(tx, token)
+                    .await
+                    .map_err(session_err)?;
+                if !revoked_row {
+                    return Err(InviteError::Database(
+                        "management credential was not revoked".into(),
+                    ));
+                }
+                revoked.push(token);
+            }
+            credential::Anonymize::ClearApiIssuer { token } => {
+                let Some(row) = held.iter().find(|row| row.credential.token_id == token) else {
+                    return Err(InviteError::Database("api credential was not found".into()));
+                };
+                let next = super::replaced_api_hash(&row.token_hash);
+                identities
+                    .clear_api_issuer(tx, token, next.as_bytes())
+                    .await
+                    .map_err(session_err)?;
+                cleared.push(token);
+            }
+        }
+    }
+    let fact = serde_json::to_vec(&serde_json::json!({
+        "revoked": revoked,
+        "cleared": cleared,
+    }))
+    .map_err(db)?;
+    chassis::enqueue(tx, super::CREDENTIAL_ANONYMIZED, &fact)
+        .await
+        .map_err(db)?;
     Ok(())
 }
 

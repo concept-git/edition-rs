@@ -17,6 +17,7 @@ pub type Tx = sqlx::Transaction<'static, sqlx::Postgres>;
 
 pub const USER_REGISTERED: &str = "user.registered";
 pub const USER_ERASED: &str = "user.erased";
+pub const CREDENTIAL_ANONYMIZED: &str = "credential.anonymized";
 
 #[derive(Debug)]
 pub enum SessionError {
@@ -381,6 +382,19 @@ pub trait IdentityStore {
         tx: &mut Tx,
         user_id: Uuid,
     ) -> Result<Vec<ApiCredentialMeta>, SessionError>;
+
+    async fn credentials_for_member(
+        &self,
+        tx: &mut Tx,
+        user_id: Uuid,
+    ) -> Result<Vec<HeldCredential>, SessionError>;
+
+    async fn clear_api_issuer(
+        &self,
+        tx: &mut Tx,
+        token_id: Uuid,
+        token_hash: &[u8],
+    ) -> Result<(), SessionError>;
 }
 
 pub struct NewManagementCredential<'a> {
@@ -412,6 +426,11 @@ pub struct CredentialRow {
     pub space_id: Option<Uuid>,
     pub kind: String,
     pub revoked: bool,
+}
+
+pub struct HeldCredential {
+    pub credential: CredentialRow,
+    pub token_hash: Vec<u8>,
 }
 
 pub struct NewApiCredential<'a> {
@@ -782,20 +801,13 @@ pub async fn authenticate(
         });
     }
     if let Some(found) = store.find_api_credential(pool, hash.as_bytes()).await? {
-        let scopes = api_scopes(&found.scopes)?;
-        return Ok(Principal {
-            kind: PrincipalKind::Member,
-            tenant_id: Some(found.tenant_id),
-            user_id: None,
-            credential: Credential::Machine(ScopeSet::empty()),
-            credential_id: Some(found.token_id),
-            api: Some(credential::Bearer::Api {
-                token: found.token_id,
-                tenant: found.tenant_id,
-                space: found.space_id,
-                scopes,
-            }),
-        });
+        return api_principal(found);
+    }
+    // Erasure replaces the stored digest with the hash of that digest. The
+    // secret is unchanged, so a miss on the first digest tries the replacement.
+    let replaced = replaced_api_hash(hash.as_bytes());
+    if let Some(found) = store.find_api_credential(pool, replaced.as_bytes()).await? {
+        return api_principal(found);
     }
     if store
         .operator_session_exists(pool, &sha256(token.as_bytes()))
@@ -1369,6 +1381,29 @@ async fn stored_api_token(
             Ok(Some(issued))
         }
     }
+}
+
+fn api_principal(found: ApiCredentialRecord) -> Result<Principal, SessionError> {
+    let scopes = api_scopes(&found.scopes)?;
+    Ok(Principal {
+        kind: PrincipalKind::Member,
+        tenant_id: Some(found.tenant_id),
+        user_id: None,
+        credential: Credential::Machine(ScopeSet::empty()),
+        credential_id: Some(found.token_id),
+        api: Some(credential::Bearer::Api {
+            token: found.token_id,
+            tenant: found.tenant_id,
+            space: found.space_id,
+            scopes,
+        }),
+    })
+}
+
+/// Digest written when an API issuer is cleared. Callers store this in place
+/// of the previous digest; `authenticate` resolves the same secret through it.
+pub(super) fn replaced_api_hash(previous: &[u8]) -> bearer::TokenHash {
+    bearer::hash(previous)
 }
 
 fn api_scopes(names: &[String]) -> Result<credential::ApiScopes, SessionError> {

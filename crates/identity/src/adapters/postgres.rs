@@ -3,10 +3,11 @@ use uuid::Uuid;
 
 use crate::domain::{FailureCount, Role, TenantAccess};
 use crate::usecase::{
-    Account, ApiCredentialMeta, ApiCredentialRecord, CredentialRow, Credentials, IdentityStore,
-    InvitationRecord, InviteError, InviteStore, LockedUser, ManagementCredentialMeta,
-    ManagementCredentialRecord, MemberView, NewApiCredential, NewInvitation,
-    NewManagementCredential, NewSession, NewUser, SessionError, SessionRecord, TenantState, Tx,
+    Account, ApiCredentialMeta, ApiCredentialRecord, CredentialRow, Credentials, HeldCredential,
+    IdentityStore, InvitationRecord, InviteError, InviteStore, LockedUser,
+    ManagementCredentialMeta, ManagementCredentialRecord, MemberView, NewApiCredential,
+    NewInvitation, NewManagementCredential, NewSession, NewUser, SessionError, SessionRecord,
+    TenantState, Tx,
 };
 
 #[derive(Clone, Copy)]
@@ -517,7 +518,7 @@ impl IdentityStore for PgStore {
         let rows: Vec<(Uuid, String, Uuid, Vec<String>, bool)> = sqlx::query_as(
             "SELECT token_id, name, space_id, scopes, revoked_at IS NOT NULL
              FROM identity.credentials
-             WHERE kind = 'api' AND user_id = $1
+             WHERE kind = 'api' AND (user_id = $1 OR user_id IS NULL)
              ORDER BY created_at, token_id",
         )
         .bind(user_id)
@@ -553,6 +554,76 @@ impl IdentityStore for PgStore {
         .await
         .map_err(db)?;
         Ok(result.rows_affected() == 1)
+    }
+
+    async fn credentials_for_member(
+        &self,
+        tx: &mut Tx,
+        user_id: Uuid,
+    ) -> Result<Vec<HeldCredential>, SessionError> {
+        let rows: Vec<(
+            Uuid,
+            Uuid,
+            Option<Uuid>,
+            Option<Uuid>,
+            String,
+            bool,
+            Vec<u8>,
+        )> = sqlx::query_as(
+            "SELECT token_id, tenant_id, user_id, space_id, kind,
+                        revoked_at IS NOT NULL, token_hash
+                 FROM identity.credentials
+                 WHERE user_id = $1
+                 ORDER BY created_at, token_id
+                 FOR UPDATE",
+        )
+        .bind(user_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(token_id, tenant_id, user_id, space_id, kind, revoked, token_hash)| {
+                    HeldCredential {
+                        credential: CredentialRow {
+                            token_id,
+                            tenant_id,
+                            user_id,
+                            space_id,
+                            kind,
+                            revoked,
+                        },
+                        token_hash,
+                    }
+                },
+            )
+            .collect())
+    }
+
+    async fn clear_api_issuer(
+        &self,
+        tx: &mut Tx,
+        token_id: Uuid,
+        token_hash: &[u8],
+    ) -> Result<(), SessionError> {
+        let result = sqlx::query(
+            "UPDATE identity.credentials
+             SET user_id = NULL, token_hash = $2
+             WHERE token_id = $1 AND kind = 'api'",
+        )
+        .bind(token_id)
+        .bind(token_hash)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        if result.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(SessionError::Database(
+                "api credential was not anonymized".into(),
+            ))
+        }
     }
 }
 
