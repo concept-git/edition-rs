@@ -4,7 +4,7 @@
 
 **Blocked by:** 01, 02
 
-**Status:** ready-for-agent
+**Status:** claimed
 
 - [ ] 删除成员后，他名下的管理令牌不能再调用管理命令
 - [ ] 他签发的接口令牌仍然能按自己的空间和范围工作
