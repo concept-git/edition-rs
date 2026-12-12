@@ -1,0 +1,28 @@
+[package]
+name = "delivery-io"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+axum = "0.8"
+hickory-resolver = { version = "0.25", default-features = false, features = ["tokio", "system-config"] }
+meilisearch-sdk = { version = "0.33", default-features = false, features = ["reqwest", "tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "migrate"] }
+tokio = { version = "1", features = ["net", "time", "io-util"] }
+tracing = "0.1"
+utoipa = { version = "5", features = ["uuid"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+webpki-roots = "1"
+db = { package = "db", path = "../../platform/db" }
+outbox = { package = "outbox", path = "../../platform/outbox" }
+delivery-domain = { package = "delivery-domain", path = "../domain" }
+delivery-app = { package = "delivery-app", path = "../app" }
+identity = { package = "identity-io", path = "../../identity/io" }
+access = { package = "access-io", path = "../../access/io" }
+authoring = { package = "authoring-io", path = "../../authoring/io" }
+release = { package = "release-io", path = "../../release/io" }

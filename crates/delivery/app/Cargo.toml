@@ -1,0 +1,20 @@
+[package]
+name = "delivery-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "migrate"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v7", "serde"] }
+db = { package = "db", path = "../../platform/db" }
+outbox = { package = "outbox", path = "../../platform/outbox" }
+delivery-domain = { package = "delivery-domain", path = "../domain" }
+identity = { package = "identity-app", path = "../../identity/app" }
+access = { package = "access-app", path = "../../access/app" }
+authoring = { package = "authoring-app", path = "../../authoring/app" }
+release = { package = "release-app", path = "../../release/app" }

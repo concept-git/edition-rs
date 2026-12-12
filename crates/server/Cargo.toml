@@ -1,0 +1,35 @@
+[package]
+name = "server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+log = { path = "../platform/log" }
+access = { package = "access-io", path = "../access/io" }
+audit = { package = "audit-io", path = "../audit/io" }
+authoring = { package = "authoring-io", path = "../authoring/io" }
+axum = "0.8"
+delivery = { package = "delivery-io", path = "../delivery/io" }
+identity = { package = "identity-io", path = "../identity/io" }
+db = { path = "../platform/db" }
+outbox = { path = "../platform/outbox" }
+release = { package = "release-io", path = "../release/io" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[dev-dependencies]
+db = { path = "../platform/db" }
+outbox = { path = "../platform/outbox" }
+http-body-util = "0.1"
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+uuid = { version = "1", features = ["v7"] }

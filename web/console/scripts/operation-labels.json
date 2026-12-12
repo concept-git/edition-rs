@@ -1,0 +1,194 @@
+{
+  "authoring.modify_space": {
+    "label": "重命名空间",
+    "group": "organization"
+  },
+  "authoring.create_collection_route": {
+    "label": "创建分组",
+    "group": "organization"
+  },
+  "authoring.read_collection_route": {
+    "label": "查看分组",
+    "group": "organization"
+  },
+  "authoring.add_collection_page_route": {
+    "label": "添加分组页面",
+    "group": "organization"
+  },
+  "authoring.list_page_tags": {
+    "label": "页面标签",
+    "group": "organization"
+  },
+  "authoring.attach_tag_route": {
+    "label": "添加页面标签",
+    "group": "organization"
+  },
+  "authoring.detach_tag_route": {
+    "label": "移除页面标签",
+    "group": "organization"
+  },
+  "authoring.create_tag_route": {
+    "label": "创建标签",
+    "group": "organization"
+  },
+  "release.confirm_drift": {
+    "label": "确认内容漂移",
+    "group": "releases"
+  },
+  "release.export_bundle": {
+    "label": "导出 Bundle",
+    "group": "releases"
+  },
+  "release.read_export": {
+    "label": "读取导出结果",
+    "group": "releases"
+  },
+  "release.retry_export": {
+    "label": "重试导出",
+    "group": "releases"
+  },
+  "release.import_bundle": {
+    "label": "导入 Bundle",
+    "group": "releases"
+  },
+  "release.read_import": {
+    "label": "读取导入结果",
+    "group": "releases"
+  },
+  "release.retry_import": {
+    "label": "重试导入",
+    "group": "releases"
+  },
+  "release.list_releases": {
+    "label": "版本列表",
+    "group": "releases"
+  },
+  "release.build_release": {
+    "label": "构建版本",
+    "group": "releases"
+  },
+  "release.read_release": {
+    "label": "查看版本",
+    "group": "releases"
+  },
+  "release.discard_release": {
+    "label": "废弃版本",
+    "group": "releases"
+  },
+  "release.promote_release": {
+    "label": "设为主版本",
+    "group": "releases"
+  },
+  "release.rollback_release": {
+    "label": "回滚到此版本",
+    "group": "releases"
+  },
+  "delivery.create_site": {
+    "label": "创建站点",
+    "group": "sites"
+  },
+  "delivery.add_domain": {
+    "label": "添加域名",
+    "group": "sites"
+  },
+  "delivery.promote_domain": {
+    "label": "设为主域名",
+    "group": "sites"
+  },
+  "delivery.mount_space": {
+    "label": "挂载空间",
+    "group": "sites"
+  },
+  "delivery.remove_mount": {
+    "label": "移除挂载",
+    "group": "sites"
+  },
+  "access.grant_member": {
+    "label": "授予空间访问权",
+    "group": "access"
+  },
+  "access.grant_site": {
+    "label": "授予站点访问权",
+    "group": "access"
+  },
+  "access.restrict_page": {
+    "label": "收窄页面访问范围",
+    "group": "access"
+  },
+  "access.clear_page_restriction": {
+    "label": "恢复空间权限继承",
+    "group": "access"
+  },
+  "identity.show_tenant": {
+    "label": "租户详情",
+    "group": "members"
+  },
+  "identity.create_invitation": {
+    "label": "邀请成员",
+    "group": "members"
+  },
+  "identity.create_member": {
+    "label": "添加成员",
+    "group": "members"
+  },
+  "identity.create_team": {
+    "label": "创建团队",
+    "group": "members"
+  },
+  "identity.delete_owner": {
+    "label": "移除所有者",
+    "group": "members"
+  },
+  "identity.transfer_ownership": {
+    "label": "移交所有权",
+    "group": "members"
+  },
+  "identity.list_members": {
+    "label": "团队成员",
+    "group": "members"
+  },
+  "identity.join_team": {
+    "label": "加入团队",
+    "group": "members"
+  },
+  "identity.list_tokens": {
+    "label": "机器令牌列表",
+    "group": "members"
+  },
+  "identity.issue_token": {
+    "label": "签发机器令牌",
+    "group": "members"
+  },
+  "identity.revoke_token": {
+    "label": "撤销机器令牌",
+    "group": "members"
+  },
+  "audit.list_audit": {
+    "label": "审计记录",
+    "group": "audit"
+  },
+  "audit.open_export": {
+    "label": "创建审计导出",
+    "group": "audit"
+  },
+  "audit.read_export": {
+    "label": "读取导出结果",
+    "group": "audit"
+  },
+  "audit.seal_export": {
+    "label": "完成审计导出",
+    "group": "audit"
+  },
+  "identity.list_api_tokens": {
+    "label": "空间 API 令牌列表",
+    "group": "members"
+  },
+  "identity.issue_api_token": {
+    "label": "签发空间 API 令牌",
+    "group": "members"
+  },
+  "identity.revoke_api_token": {
+    "label": "撤销空间 API 令牌",
+    "group": "members"
+  }
+}

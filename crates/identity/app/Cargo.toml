@@ -1,0 +1,19 @@
+[package]
+name = "identity-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.22"
+getrandom = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "migrate", "time"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+aes-gcm = { version = "0.10", features = ["getrandom"] }
+argon2 = "0.6.0"
+db = { package = "db", path = "../../platform/db" }
+outbox = { package = "outbox", path = "../../platform/outbox" }
+identity-domain = { package = "identity-domain", path = "../domain" }
